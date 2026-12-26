@@ -1,0 +1,39 @@
+<!doctype html><meta charset="utf-8"><title>日蚀 · 光圈试样</title>
+<style>body{background:#161920;display:grid;place-items:center;min-height:95vh}canvas{width:min(94vw,780px)}</style><canvas width="512" height="512"></canvas>
+<script id="v" type="x-shader/x-vertex">#version 300 es
+in vec2 position;
+in vec2 uv;
+out vec2 vUv;
+void main(){vUv=uv; gl_Position=vec4(position,0.,1.);}
+</script>
+<script id="f" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 frag;
+uniform float pulse;
+uniform vec3 gold;
+void main(){
+ vec2 p=vUv-.5;
+ float r=length(p);
+ float a=atan(p.y,p.x);
+ float ray=.5+.5*cos(a*12.-pulse*4.);
+ float hot=exp(-160.*abs(r-.275-.009*ray));
+ float wave=sin(8.*a+pulse*5.)*.009;
+ float rim=exp(-280.*abs(r-.32-wave));
+ float corona=exp(-26.*abs(r-.27))*pow(ray,3.);
+ float e=hot+rim*.47+corona*.72;
+ frag=vec4(mix(gold,vec3(.9,.98,1.),hot*.75)*e*2.,clamp(e*2.,0.,1.));
+}</script><script>
+const g=document.querySelector('canvas').getContext('webgl2',{preserveDrawingBuffer:true,alpha:false}),pr=g.createProgram()
+for(const [name,type] of [['v',g.VERTEX_SHADER],['f',g.FRAGMENT_SHADER]]){
+ const s=g.createShader(type);g.shaderSource(s,document.getElementById(name).textContent);g.compileShader(s);g.attachShader(pr,s)
+}
+g.linkProgram(pr);g.useProgram(pr)
+for(const [n,values] of [['position',[-1,-1,1,-1,-1,1,-1,1,1,-1,1,1]],['uv',[0,0,1,0,0,1,0,1,1,0,1,1]]]){
+ const buf=g.createBuffer();g.bindBuffer(g.ARRAY_BUFFER,buf);g.bufferData(g.ARRAY_BUFFER,new Float32Array(values),g.STATIC_DRAW)
+ const a=g.getAttribLocation(pr,n);g.enableVertexAttribArray(a);g.vertexAttribPointer(a,2,g.FLOAT,false,0,0)
+}
+g.enable(g.BLEND);g.blendFunc(g.ONE,g.ONE_MINUS_SRC_ALPHA)
+window.renderAt=t=>{g.clearColor(.055,.07,.1,1);g.clear(g.COLOR_BUFFER_BIT);g.uniform1f(g.getUniformLocation(pr,'pulse'),t*1.6);g.uniform3f(g.getUniformLocation(pr,'gold'),1,.37,.048);g.drawArrays(g.TRIANGLES,0,6)}
+renderAt(.52)
+</script>

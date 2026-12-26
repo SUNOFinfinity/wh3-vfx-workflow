@@ -1,128 +1,53 @@
-# wh3-vfx-workflow
+# WH3 VFX Workflow
 
-面向 **《全面战争：战锤 3》**（Total War: WARHAMMER III）的 **Route-A 原生特效制作、沙箱 L2 审片、动作同屏对齐与安全烘焙工作流**，开箱适配 **Codex Skills**。
+为《全面战争：战锤 3》制作特效的 Windows 工具集。用 Codex 描述想要的效果，或直接运行命令行。**先看从沙箱包回读的视频，再决定是否烘焙。** 游戏目录只作输入，工作流不启动游戏或修改全局 Shader 清单。
 
-- **安全原则**：全程只读游戏目录，不改 `fxc/shaders.manifest`，不自动启动游戏、Terry 或 Mod Manager；所有特效先在独立沙箱包渲染 L2 视频与多环境诊断图，经你签收后再基于独立基线哈希校验落盘。
-- **内置 4 个 Codex Skills**：
-  1. `$wh3-vfx-author-preview`：从标准 IR 编译独立沙箱包，回读产出 L1-A/B 校验、双视角 L2 MP4、多环境诊断图与签收 JSON。
-  2. `$wh3-action-vfx-from-pack`：从 MOD Pack 提取单位动作、骨骼轨迹与蒙皮模型，在 Houdini 中对齐挂骨/偏移并生成**动作+特效同屏 L2 预览视频**，签收后安全写回 `.anm.meta` 事件。
-  3. `$wh3-vfx-bake-pack`：核对已签收沙箱与镜头参数，逐条 SHA-256 回读写入目标 MOD Pack 并复验成品包。
-  4. `$vfx-art-direction`：特效美术指导技能，把“简陋、贴纸感、像灯管、缺立体感”等观感问题转成可验证的造型、材质、运动与节奏修改。
+[安装与卸载](docs/INSTALL.md) · [从预览到烘焙](docs/USAGE.md) · [升级说明](CHANGELOG.md) · [实测结果与复现](docs/VALIDATION.md)
 
----
+## 先选一条工作流
 
-## 两条核心工作流
+| 想完成的事 | Codex Skill | 先验收什么 |
+| --- | --- | --- |
+| 制作光环、爆发、轨迹或贴地效果 | [`$wh3-vfx-author-preview`](skills/wh3-vfx-author-preview/SKILL.md) | 双机位视频、环境对照、地表与闪变诊断 |
+| 让枪口焰、刀光跟随动作 | [`$wh3-action-vfx-from-pack`](skills/wh3-action-vfx-from-pack/SKILL.md) | 单位与特效同屏，检查挂骨、方向、起止帧 |
+| 把已签收的效果写入指定工作包 | [`$wh3-vfx-bake-pack`](skills/wh3-vfx-bake-pack/SKILL.md) | 基线、资源回读、成品重绘和逐帧比对 |
+| 移植自有 GLSL、HLSL、WebGL2 或原生效果包 | [`$wh3-vfx-shader-port`](skills/wh3-vfx-shader-port/SKILL.md) | 编译反射、实际绘制、源与 L2 同时刻对照 |
+| 调整造型、材质和节奏 | [`$vfx-art-direction`](skills/vfx-art-direction/SKILL.md) | 轮廓、明暗层次、动作重音 |
 
-```text
-工作流一（常规法术 / 弹道 / 光环 / 爆炸 / VAT 特效）：
-  [$vfx-art-direction] + [$wh3-vfx-author-preview]  ──▶  审 L2 MP4 & 诊断图  ──▶  [$wh3-vfx-bake-pack] 写回 MOD Pack
+## 第一次安装
 
-工作流二（绑定单位动作的枪口焰 / 刀光 / 砸地 / 挂骨特效）：
-  [$vfx-art-direction] + [$wh3-action-vfx-from-pack] ──▶  审动作同屏 L2 MP4  ──▶  [$wh3-vfx-bake-pack] 入包 + 写回 .anm.meta 事件
-```
+准备 Windows 10/11 x64、Python 3.10+ x64 和本机正版游戏；使用 Skills 时还需要 Codex。把仓库解压或克隆到**游戏目录外**的可写文件夹。
 
----
-
-## 3 步傻瓜式安装（Windows 10/11 + Codex）
-
-### 前置条件
-- 已安装正版 **Total War: WARHAMMER III**（支持 Steam 自动发现；非 Steam 或自定义位置可在配置里指定）
-- 已安装 **Python 3.10+**（安装时勾选 `Add python.exe to PATH`）与 **Codex**
-- （可选）**Houdini**（使用 Houdini 制作场景或动作对齐时需要）
-- （可选）**Node.js 18+**（仅在显式校验 `host_csc` 时需要；ESF/CSC 编解码器已内置于 `baker/csc_codec/`）
-
-### 第 1 步：克隆仓库
-```powershell
+~~~powershell
 git clone https://github.com/SUNOFinfinity/wh3-vfx-workflow.git
 cd wh3-vfx-workflow
-```
+~~~
 
-### 第 2 步：一键安装（自动建环境、装依赖、部署 Codex Skills 并体检）
+- **新装常规制作与烘焙**：双击 `install.bat`。体检通过后重启 Codex。
+- **同时需要动作工具和 HTML 捕获**：先安装 Node.js 20+（含 npm）与 Edge，改用 `.\install.bat -WithActionTools -WithHtmlTools`。
+- **已有自用 Skills 或其他烘焙器**：在单独的副本中运行 `.\install.bat -Isolated`。只部署到本副本的 `work/isolated-skills/`，不更换用户级烘焙器。参见[隔离试用](docs/INSTALL.md)。
 
-- **仅使用工作流一（常规特效制作 + 烘焙）**：双击 `install.bat`，或运行：
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\install.ps1
-  ```
-- **同时使用工作流二（动作提取 + 动作同屏预览 + 事件写回）**：
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithActionTools
-  ```
-  > 如果你本机已经有 AssetEditor 或 RPFM，可直接指定路径免重复下载：
-  > ```powershell
-  > powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithActionTools -AssetEditorDir "D:\Tools\AssetEditor" -RpfmCli "D:\Tools\RPFM\rpfm_cli.exe"
-  > ```
+也可以直接在仓库根目录的 PowerShell 试跑，不需要先配置 Codex：
 
-安装脚本会自动完成：
-1. 创建仓库内隔离环境 `.venv` 并安装 `numpy`、`Pillow`、`zstandard`；
-2. 自动探测或下载 `texconv.exe`、`ffmpeg.exe`（加 `-WithActionTools` 时同时处理 `rpfm_cli.exe`、`schema_wh3.ron` 与 `AssetEditor`）到被 `.gitignore` 忽略的 `tools/`；
-3. 生成 `wh3_vfx_config.json`；
-4. 将 4 个 Skill 安装到 `$HOME\.codex\skills\`，并注册用户级环境变量 `WH3_VFX_BAKER`；
-5. 自动运行 `baker/doctor.py` 体检并输出报告。
+~~~powershell
+$py = '.\.venv\Scripts\python.exe'
+& $py .\baker\check_registry.py --local
+& $py .\examples\generate_smoke_ir.py --out .\work\smoke_ir
+& $py .\baker\preview_ir.py --ir .\work\smoke_ir --out-dir .\work\smoke_review --keep-sandbox-pack --fps auto --width 416 --height 234 --compare-env snow_prologue
+~~~
 
-### 第 3 步：重启 Codex，跑一次 30 秒冒烟测试（可选）
-```powershell
-.\.venv\Scripts\python.exe .\examples\generate_smoke_ir.py --out .\work\smoke_ir
-.\.venv\Scripts\python.exe .\baker\preview_ir.py --ir .\work\smoke_ir --out-dir .\work\smoke_preview --keep-sandbox-pack --env daylight --cam-mode ground --fps 12
-```
-打开 `work\smoke_preview\smoke_golden_burst_l2_preview.mp4`，看到金色爆发动画即代表整条渲染与编译链路完全打通。
+打开 `work/smoke_review/smoke_golden_burst_l2_preview.mp4` 看金色爆发。保留同目录的签收 JSON、诊断图和沙箱包。再次运行请换新目录。
 
----
+## 150 个原生 Shader 的支持范围
 
-## 在 Codex 里怎么用（直接发自然语言）
+**7 个专用通路 + 143 个扩展通路**，覆盖 102 个网格、31 个蒙皮、7 个地形、8 个粒子和 2 个贴花 Shader。四个工作流共用 [注册表](baker/shader_registry.json)、`Shaders.ps1` 和本地材质接入台。公开索引记录名称、参数类型、槽位及 957 个材质候选的引用；实际默认值、纹理、程序与宿主从使用者本机读取。
 
-重启 Codex（让新装的 Skills 与 `WH3_VFX_BAKER` 生效）后，在任意 MOD 工作目录直接对话即可：
+- **L1** 检查 IR（效果清单和输入）与编译后的包。**L2** 从包重绘，检查可见性、时序和资源一致性。**L3** 在游戏内验证挂接、色彩、天气、遮挡与性能。
+- 本次 150/150 个隔离试样均有可见输出。扩展通路及 VAT 保持 `sandbox_only`；专用通路仍要通过各自检查。完整试样可见不代表所有材质、任意场景或所有宿主均可发布。
+- 可选的 15 个原创程序接口不计入原生数量。只连接本地授权库，不附供体。自有源码可独立移植，无需这 15 个程序。原创与原生导入包的专用候选输出只供 L3 验证。
 
-- **工作流一 · 制作并审片**：
-  > 用 `$vfx-art-direction` 和 `$wh3-vfx-author-preview` 做一个金色圣光冲击波特效，挂地半径 6 米，持续 2.5 秒，生成 L2 视频和多环境对照图给我审片，暂不写目标 MOD 包。
-- **工作流一 · 签收并入包**：
-  > 上一版 L2 视频通过了，请用 `$wh3-vfx-bake-pack` 把它写进 `D:\my_mod\test.pack`，宿主键是 `my_holy_wave`。
-- **工作流二 · 基于单位动作做特效**：
-  > 用 `$wh3-action-vfx-from-pack` 从 `D:\my_mod\my_unit.pack` 提取单位 `my_gunner` 的开火动作和模型，在枪口位置做一个火光与烟尘特效，生成动作同屏 L2 视频给我看。
-- **工作流二 · 签收并写回动作事件**：
-  > 动作同屏视频对齐没问题，请先烘焙特效再写回 `D:\my_mod\my_unit.pack` 的动作事件。
+进阶：[制作规范](baker/WH3_VFX_AUTHORING_SPEC.md) · [材质与接入台](baker/SHADER_BRIDGE.md) · [防闪和地表](baker/VFX_STABILITY.md) · [外部移植](baker/EXTERNAL_PORT.md) · [角色材质](baker/character_port/CHARACTER.md)
 
----
+## 分发边界
 
-## 配置与排错
-
-所有路径均由根目录 `wh3_vfx_config.json`（模板见 `wh3_vfx_config.example.json`）或同名环境变量覆盖，随时可复跑体检：
-
-```powershell
-# 工作流一体检
-.\.venv\Scripts\python.exe .\baker\doctor.py --profile basic
-
-# 工作流一 + 工作流二完整体检
-.\.venv\Scripts\python.exe .\baker\doctor.py --profile action
-```
-
-常见问题：
-- **PowerShell 报脚本执行策略错误**：始终通过 `install.bat` 或 `powershell -ExecutionPolicy Bypass -File ...` 运行。
-- **找不到战锤 3 目录**：在 `wh3_vfx_config.json` 中手动填入 `"WH3_GAME_DIR": "你的Steam库/steamapps/common/Total War WARHAMMER III"`。
-- **ANGLE GLES3 检测失败**：自动探测会优先检查游戏目录、系统 `PATH` 以及本机 Edge/Chrome 附带的 `libEGL.dll` + `libGLESv2.dll`；若未命中，将任意 64 位 ANGLE 的 `libEGL.dll` 与 `libGLESv2.dll` 放入 `tools/angle/`，或在 `wh3_vfx_config.json` 指定 `ANGLE_DLL_DIR`。
-- **卸载 Skills**：运行 `powershell -ExecutionPolicy Bypass -File .\uninstall.ps1`（不删本地仓库）。
-
----
-
-## 仓库结构
-
-```text
-wh3-vfx-workflow/
-├── install.bat / install.ps1 / uninstall.ps1   # 一键安装与卸载
-├── requirements.txt                            # Python 依赖（numpy, Pillow, zstandard）
-├── wh3_vfx_config.example.json                 # 配置模板
-├── baker/                                      # Route-A IR 编译、L1/L2 校验与安全烘焙引擎
-│   ├── csc_codec/                              # 内置 ESF/CSC 无损编解码器（MIT）
-│   ├── manifest.schema.json                    # 标准 IR JSON Schema
-│   └── WH3_VFX_AUTHORING_SPEC.md               # Route-A 制作与材质规范
-├── skills/                                     # 4 个 Codex Skills 源码
-│   ├── wh3-vfx-author-preview/
-│   ├── wh3-vfx-bake-pack/
-│   ├── wh3-action-vfx-from-pack/
-│   └── vfx-art-direction/
-└── examples/
-    └── generate_smoke_ir.py                    # 最小自测 IR 生成器
-```
-
-## 开源协议与声明
-
-本项目采用 **MIT License**（见 [LICENSE](LICENSE)）。第三方组件版权与许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本仓库不包含任何《全面战争：战锤 3》官方游戏文件或第三方 MOD 资产。
+项目代码采用 [MIT](LICENSE)。[第三方说明](THIRD_PARTY_NOTICES.md)列出随附组件、按需安装的工具和自备输入。仓库不含官方游戏文件、私人 MOD 或第三方供体。工作包、预览面板、截图和导出文件可能引用或含有本地素材，请勿把工作目录当作发布包。

@@ -83,7 +83,9 @@ def build_rmv2_v7(
     # 8..12: uv0 (2 * f16)
     uv0 = uvs[:, :2].astype(np.float16)
     vbuf[:, 8:12] = uv0.view(np.uint8).reshape(vcnt, 4)
-    # 12..16: uv1 (0, 0) already zero
+    # Optional second UV pair for extended material varyings.
+    if uvs.shape[1]==4:
+        vbuf[:,12:16]=np.ascontiguousarray(uvs[:,2:4],dtype='<f2').view('u1').reshape(vcnt,4)
     # 16..20: normal BGRA8
     vbuf[:, 16:20] = _pack_bgra8_vec(normals)
     # 20..24: tangent BGRA8

@@ -43,7 +43,7 @@ def resolve(key, candidates, fallback):
 
 
 def steam_games():
-    roots = [Path(os.getenv("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Steam"]
+    roots = [Path(os.getenv("ProgramFiles(x86)") or os.getenv("ProgramFiles") or TOOLS_DIR) / "Steam"]
     if sys.platform == "win32":
         import winreg
 
@@ -74,7 +74,7 @@ def _houdini_candidates():
         out.append(Path(hython).parent)
     if (Path(sys.executable).parent.parent / "bin/hython.exe").is_file():
         out.append(Path(sys.executable).parent.parent / "bin")
-    for base in (Path(os.getenv("ProgramFiles", "C:/Program Files")) / "Side Effects Software",):
+    for base in (Path(os.getenv("ProgramFiles") or TOOLS_DIR) / "Side Effects Software",):
         if base.is_dir():
             bins = sorted(base.glob("Houdini */bin"), reverse=True)
             out.extend(p for p in bins if (p / "hython.exe").is_file())
@@ -89,10 +89,10 @@ def _angle_candidates(game_dir: str):
     candidates.extend(Path(s) for s in os.get_exec_path() if s)
     # Chromium/Edge/Chrome installations on Windows commonly include ANGLE DLLs.
     for root in (
-        Path(os.getenv("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Microsoft/Edge/Application",
-        Path(os.getenv("ProgramFiles", "C:/Program Files")) / "Microsoft/Edge/Application",
-        Path(os.getenv("ProgramFiles", "C:/Program Files")) / "Google/Chrome/Application",
-        Path(os.getenv("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Google/Chrome/Application",
+        Path(os.getenv("ProgramFiles(x86)") or os.getenv("ProgramFiles") or TOOLS_DIR) / "Microsoft/Edge/Application",
+        Path(os.getenv("ProgramFiles") or TOOLS_DIR) / "Microsoft/Edge/Application",
+        Path(os.getenv("ProgramFiles") or TOOLS_DIR) / "Google/Chrome/Application",
+        Path(os.getenv("ProgramFiles(x86)") or os.getenv("ProgramFiles") or TOOLS_DIR) / "Google/Chrome/Application",
     ):
         if root.is_dir():
             candidates.extend(sorted((p for p in root.iterdir() if p.is_dir()), reverse=True))
@@ -126,7 +126,8 @@ def _slot_file_candidates(asseteditor_dir: str):
     return out
 
 
-WH3_GAME_DIR = resolve("WH3_GAME_DIR", steam_games(), Path("C:/Program Files (x86)/Steam/steamapps/common/Total War WARHAMMER III"))
+WH3_GAME_DIR = resolve("WH3_GAME_DIR", steam_games(), TOOLS_DIR / "unconfigured-game")
+WH3_AUTHORED_DIR = resolve("WH3_AUTHORED_DIR", [], TOOLS_DIR / "authored")
 WH3_DATA_DIR = resolve("WH3_DATA_DIR", [], Path(WH3_GAME_DIR) / "data")
 PYTHON_EXE = resolve("PYTHON_EXE", [sys.executable], sys.executable)
 HOUDINI_BIN_DIR = resolve("HOUDINI_BIN_DIR", _houdini_candidates(), "")

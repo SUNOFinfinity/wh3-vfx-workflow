@@ -10,6 +10,8 @@ class VanillaIndex:
     def __init__(self, packs, cache=None):
         self.paths=[str(Path(p).resolve()) for p in packs if Path(p).is_file()]
         folder=Path(cache or os.getenv('WH3_VFX_CACHE_DIR',Path(tempfile.gettempdir())/'wh3_vfx_baker'))
+        from pfh5 import guard_output
+        guard_output(folder)
         folder.mkdir(parents=True,exist_ok=True)
         self.db=sqlite3.connect(folder/'pfh5-index-v1.sqlite', timeout=60)
         self.db.executescript('CREATE TABLE IF NOT EXISTS packs(path TEXT PRIMARY KEY,mtime INTEGER,size INTEGER); CREATE TABLE IF NOT EXISTS entries(pack TEXT,key TEXT,off INTEGER,size INTEGER,flag INTEGER,PRIMARY KEY(pack,key)) WITHOUT ROWID;')

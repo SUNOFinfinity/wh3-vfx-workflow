@@ -12,7 +12,10 @@ def boolean(s):
  if s.lower() not in ('true','false'):raise argparse.ArgumentTypeError('Use true or false')
  return s.lower()=='true'
 def digest(path):
- with Path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+ h=hashlib.sha256()
+ with Path(path).open('rb') as f:
+  for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+ return h.hexdigest()
 def backup(target,base,expected):
  if base.exists():
   if os.path.samefile(target,base) or digest(base)!=expected:raise ValueError('Baseline is not the current pre-event pack. Select a new, distinct backup after the VFX bake.')
@@ -43,6 +46,7 @@ def run(a):
  if not s.target.has('vfx/'+a.vfx_key+'.xml'):raise ValueError('Bake the reviewed wrapper into this working pack before installing the action event.')
  if a.review:
   rev=json.loads(Path(a.review).read_text('utf8'));required={'wrapper':a.vfx_key,'meta':n,'bone':a.bone_index,'start':a.start,'end':a.end,'tracking':a.tracking,'offset_pos':a.offset_pos,'offset_rot':a.offset_rot}
+  if rev.get('shader_review',{}).get('sandbox_only'):raise ValueError('Sandbox-only shaders cannot authorize an action event.')
   if rev['status']!='PASS' and not (rev['status']=='PARTIAL' and a.accept_partial):raise ValueError('Review is not PASS. Resolve omissions, or explicitly accept PARTIAL with --accept-partial after manual review.')
   for k,v in required.items():
    if rev.get(k)!=v:raise ValueError('Reviewed event differs: '+k)
@@ -105,4 +109,3 @@ if __name__=='__main__':
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('--pack',required=True);p.add_argument('--baseline-pack');p.add_argument('--anim-meta',required=True);p.add_argument('--vfx-key',required=True)
  p.add_argument('--start',type=float,required=True);p.add_argument('--end',type=float,required=True);p.add_argument('--bone-index',type=int,required=True);p.add_argument('--offset-pos',type=vec,default=[0.,0.,0.]);p.add_argument('--offset-rot',type=vec,default=[0.,0.,0.]);p.add_argument('--tracking',type=boolean,required=True)
  p.add_argument('--game-data');p.add_argument('--review');p.add_argument('--apply',action='store_true');p.add_argument('--accept-partial',action='store_true');run(p.parse_args())
-

@@ -9,16 +9,18 @@
 - Full license text: `baker/csc_codec/vendor/esf/LICENSE`
 - File hashes & provenance: `baker/csc_codec/vendor/esf/provenance.json`
 
-## External Tools (Downloaded or Located Locally at Install Time)
+## Dependencies obtained separately
 
-These third-party binaries are **not** committed to this repository; `install.ps1` locates existing local installations or downloads them on demand into the git-ignored `tools/` directory:
+Only the codec listed above is vendored. The project's MIT license does not relicense the tools or inputs below. Keep the notices supplied with the distribution you use.
 
-- **DirectXTex (`texconv.exe`)**: Microsoft Corporation — MIT License (https://github.com/microsoft/DirectXTex)
-- **FFmpeg (`ffmpeg.exe`)**: FFmpeg Project — LGPL/GPL (https://ffmpeg.org/)
-- **RPFM (`rpfm_cli.exe` & `schema_wh3.ron`)**: Frodo45127 — MIT License (https://github.com/Frodo45127/rpfm)
-- **AssetEditor (`Shared.GameFormats.dll` & AnimationSlots)**: TheAssetEditor contributors — MIT License (https://github.com/olekristianhomelien/TheAssetEditor)
-- **ANGLE (`libEGL.dll`, `libGLESv2.dll`)**: The ANGLE Project — BSD 3-Clause License (https://github.com/google/angle)
+- Python environment: [NumPy](https://numpy.org/), [Pillow](https://python-pillow.org/) and [python-zstandard](https://github.com/indygreg/python-zstandard) are installed by pip from `requirements.txt` or a local wheel directory.
+- Core tools: the installer can locate or download [DirectXTex / texconv](https://github.com/microsoft/DirectXTex) and [FFmpeg](https://ffmpeg.org/) ([Windows build](https://www.gyan.dev/ffmpeg/builds/)).
+- Optional action tools: [RPFM CLI](https://github.com/Frodo45127/rpfm), [WH3 schema](https://github.com/Frodo45127/rpfm-schemas) and [AssetEditor](https://github.com/olekristianhomelien/TheAssetEditor). `-WithActionTools` checks local paths before requesting downloads.
+- Optional HTML capture: `-WithHtmlTools` uses npm and the lockfile for [playwright-core](https://github.com/microsoft/playwright) 1.62.1 (Apache-2.0 per its package metadata). The dependency, browser and Node.js runtime are not bundled.
+- Local runtimes and development tools: [ANGLE](https://github.com/google/angle), Windows Direct3D 11 and D3DCompiler, Edge, Node.js, Houdini, MSVC and Windows SDK are detected or configured as needed. No binaries from these installations are included.
 
-## Game Assets Notice
+## Game and source materials
 
-Total War: WARHAMMER III is a trademark of Creative Assembly / SEGA. This repository contains no game files, proprietary shaders, or copyrighted mod assets. Users must own a legal installation of the game; all tools treat the game directory as strictly read-only.
+The public catalog contains lookup identifiers, parameter types, slot names and routing metadata. The workflow reads game programs, material values, textures and host models from the user's own local Total War: WARHAMMER III installation. No official game files, donor packs, private mods, third-party shader libraries or compiled shader programs are distributed here.
+
+The shader adapters and small procedural inputs under `skills/wh3-vfx-shader-port/assets/` are source examples. External programs, models, textures, references and donor packs are user inputs, not part of the examples. Use only inputs you are authorized to process. Check redistribution rights separately before sharing a generated pack, sample panel or capture.

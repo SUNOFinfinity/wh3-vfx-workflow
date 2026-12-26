@@ -43,13 +43,16 @@ from spec_validator import validate_ir, validate_pack
 
 
 def main():
+    if '--native' in sys.argv[1:]:
+        from native_ir import command
+        return command('preview')
     ap = argparse.ArgumentParser(description="Stage-1 WH3 Route-A IR -> L1+L2 Verified Preview Video (Zero MOD Pack Modification)")
     ap.add_argument("--ir", required=True, help="IR directory containing manifest.json")
     ap.add_argument("--out-dir", help="Output directory for L1 reports, L2 images, and L2 MP4 video")
     ap.add_argument("--env", default="daylight", choices=ENV_NAMES, help="WH3 environment preset")
     ap.add_argument("--cam-mode", default="auto", choices=["auto", "beam", "ground", "close"], help="Camera framing preset")
     ap.add_argument("--supersample", type=int, choices=[1, 2], default=1, help="Internal SSAA factor (2 = TAA-like anti-aliasing)")
-    ap.add_argument("--fps", type=int, default=24, help="Preview MP4 frame rate (default: 24)")
+    ap.add_argument("--fps", default="auto", help="Preview FPS or auto (prefer 60 for projected ground / continuous tracks)")
     ap.add_argument("--width", type=int, default=640, help="Per-view width (video outputs 2*width side-by-side)")
     ap.add_argument("--height", type=int, default=360, help="Per-view height")
     ap.add_argument("--compare-env", choices=ENV_NAMES, nargs="+", help="Render additional sheets from the same sandbox, pose, camera and slope")
@@ -60,7 +63,13 @@ def main():
     ap.add_argument("--export-loose", action="store_true", help="With --l3-sandbox, also export loose compiled vfx/ and db/ files for direct Assembly Kit / Terry loading")
     ap.add_argument("--l3-only", action="store_true", help="Build & L1-verify the standalone L3 sandbox pack only (skip re-rendering L2 MP4 video)")
     ap.add_argument("--slope-deg",type=float, default=0.)
+    ap.add_argument("--bridge-only", action="store_true", help="Bridge IR only: retain isolated PFH5 and audit it without generating an empty preview or L3 bundle")
     args = ap.parse_args()
+    skip_video=args.l3_only or args.bridge_only
+    if args.bridge_only:
+        if args.l3_only or args.l3_sandbox or args.l3_test_wrapper or args.export_loose or args.compare_env:
+            ap.error("--bridge-only is a separate binary-only audit, not L2/L3")
+        args.keep_sandbox_pack=True
     if not -35<=args.slope_deg<=35:ap.error("--slope-deg range: -35..35")
 
     # 1. Gate L1-A: IR Preflight Validation
@@ -90,7 +99,14 @@ def main():
     # 2. Exact Production Binary Compilation into Lightweight Standalone Sandbox Pack
     print("[Stage-1 / Sandbox Compile] Compiling DDS/RMV2/Material/VFX-XML into standalone sandbox pack...")
     pack_assets, tex_vpaths = _compile_textures(args.ir, manifest, staging_dir)
-    mat_assets, mat_vpaths = _compile_materials(manifest, tex_vpaths)
+    import shader_bridge
+    from workflow_shaders import bindings
+    material_routes=bindings(manifest)
+    bridge_profiles=shader_bridge.describe(manifest)
+    if args.bridge_only and not bridge_profiles:ap.error("--bridge-only requires bridge materials")
+    mat_assets, mat_vpaths = _compile_materials(manifest, tex_vpaths,args.ir)
+    if bridge_profiles:
+        shader_bridge.check_paths(pack_assets,mat_assets)
     pack_assets.update(mat_assets)
     mesh_assets, mesh_wsmodels = _compile_meshes(args.ir, manifest, mat_vpaths)
     pack_assets.update(mesh_assets)
@@ -114,7 +130,11 @@ def main():
 
     # 3. Gate L1-B: Binary Pack Readback Audit
     print("[Stage-1 / L1-B] Auditing compiled sandbox pack binaries (RMV2 pivot=0, BC7 zero-border, XML closure)...")
-    pk_rep = validate_pack(sandbox_pack, wrapper_keys, check_dds_borders=True)
+    bridge_records={}
+    if bridge_profiles:
+        from pfh5 import PFH5Pack
+        bridge_records=shader_bridge.stage(manifest,args.ir,tex_vpaths,PFH5Pack(sandbox_pack))
+    pk_rep = validate_pack(sandbox_pack, wrapper_keys, check_dds_borders=True, bridge_records=bridge_records)
     pk_rep.print_summary()
     pk_rep_path = os.path.join(out_dir, f"{eff_id}_l1_pack_report.json")
     with open(pk_rep_path, "w", encoding="utf-8") as f:
@@ -149,7 +169,7 @@ def main():
             f"Sandbox Pack ({pfh_stats['pack_bytes'] / 1024:.1f} KB, {pfh_stats['total_entries']} entries):\n"
             f"  {os.path.abspath(l3_pack)}\n\n"
             f"Wrappers inside sandbox pack:\n{w_list}\n\n"
-            f"Option A (Recommended - AssetEditor -> Terry Real Engine Preview):\n"
+            f"Option A (Recommended - AssetEditor.CN -> Terry Real Engine Preview):\n"
             f"  1. Open your installed AssetEditor\n"
             f"  2. Open the sandbox pack above (zero impact on your main MOD .pack!)\n"
             f"  3. Open vfx\\{wrapper_keys[0]}.xml and launch Terry Preview\n\n"
@@ -166,54 +186,19 @@ def main():
         print(f"[Stage-1 / L3 Sandbox] Ready -> {l3_pack} ({pfh_stats['pack_bytes'] / 1024:.1f} KB)")
 
     # 4. Gate L2: Pack-driven WH3 GPU Preview + MANDATORY MP4 Video
-    out_sheet = os.path.join(out_dir, f"{eff_id}_l2_sheet.png")
-    out_diag = os.path.join(out_dir, f"{eff_id}_l2_diag.png")
-    out_video = os.path.join(out_dir, f"{eff_id}_l2_preview.mp4")
-    out_tel = os.path.join(out_dir, f"{eff_id}_l2_telemetry.json")
+    import l2_review
+    sampling=None
+    if not skip_video:
+        import l2_timing
+        sampling=l2_timing.assess(sandbox_pack, wrapper_keys, float(manifest["meta"]["duration_sec"]), args.fps, manifest)
+        args.fps=sampling["selected"]
+    capture = l2_review.recipe(manifest, args)
+    comparisons, omissions, rendered = {}, [], {}
+    if not skip_video:
+        print("[Stage-1 / L2] Rendering from sandbox pack...")
+        rendered, comparisons, omissions = l2_review.render(sandbox_pack, wrapper_keys, out_dir, eff_id, capture)
 
-    if not args.l3_only:
-        print("[Stage-1 / L2] Rendering Pack-driven WH3 Preview Sheet + Diagnostic Strip + MP4 Video...")
-        dur = float(manifest["meta"]["duration_sec"])
-        phases = manifest["meta"].get("preview_phases_sec") or [round(dur * f, 2) for f in (0.06, 0.22, 0.40, 0.58, 0.78, 0.94)]
-
-        cmd = [
-            PYTHON_EXE, os.path.join(HERE, "wh3_true_preview.py"),
-            "--pack", sandbox_pack,
-            "--wrappers", ",".join(wrapper_keys),
-            "--out-sheet", out_sheet,
-            "--diagnostic-strip", out_diag,
-            "--video", out_video,
-            "--telemetry-out", out_tel,
-            "--env", args.env, "--slope-deg", str(args.slope_deg),
-            "--cam-mode", args.cam_mode,
-            "--supersample", str(args.supersample),
-            "--times", ",".join(str(x) for x in phases),
-            "--diag-time", str(phases[len(phases) // 2]),
-            "--width", str(args.width),
-            "--height", str(args.height),
-            "--video-duration", str(dur),
-            "--video-fps", str(args.fps),
-        ]
-        if any(w.get("terrain_attach") for w in manifest["host_binding"]["wrappers"]):
-            cmd.append("--sample-spawn-box")
-        if args.cam_mode == "auto" and "preview_framing_m" in manifest["meta"]:
-            cmd.extend(["--framing-m", *map(str, manifest["meta"]["preview_framing_m"])])
-        res = subprocess.run(cmd)
-        if res.returncode != 0 or not os.path.isfile(out_video):
-            print("[FAIL] L2 True WH3 preview video rendering failed!")
-            sys.exit(res.returncode or 1)
-
-    comparisons={}
-    if not args.l3_only and args.compare_env:
-        for env_name in dict.fromkeys(args.compare_env):
-            if env_name==args.env:
-                comparisons[env_name]=os.path.abspath(out_sheet);continue
-            extra=list(cmd)
-            for flag in ("--video","--video-duration","--video-fps","--diagnostic-strip"):
-                i=extra.index(flag);del extra[i:i+2]
-            sheet=os.path.join(out_dir,f"{eff_id}_l2_{env_name}.png")
-            for key,value in (("--env",env_name),("--out-sheet",sheet),("--telemetry-out",os.path.splitext(sheet)[0]+".json")):extra[extra.index(key)+1]=value
-            subprocess.run(extra,check=True);comparisons[env_name]=os.path.abspath(sheet)
+        omissions.extend(sampling["stability"]["issues"])
     if not args.keep_sandbox_pack and os.path.isfile(sandbox_pack):
         try:
             os.remove(sandbox_pack)
@@ -224,20 +209,53 @@ def main():
         "l1_ir_report_json": os.path.abspath(ir_rep_path),
         "l1_pack_report_json": os.path.abspath(pk_rep_path),
     }
-    if not args.l3_only:
-        artifacts.update({
-            "video_mp4": os.path.abspath(out_video),
-            "qa_sheet_png": os.path.abspath(out_sheet),
-            "diagnostic_strip_png": os.path.abspath(out_diag),
-            "telemetry_json": os.path.abspath(out_tel),
-        })
+    telemetry = {} if skip_video else l2_review.read(rendered["telemetry_json"])
+    if bridge_profiles and not skip_video:
+        evidence=[telemetry.get("lrci",{})]
+        for env,path in comparisons.items():
+            if env!=args.env:
+                evidence.append(l2_review.read(os.path.splitext(path)[0]+".json").get("lrci",{}))
+        for mid,row in bridge_profiles.items():
+            spec=manifest["materials"][mid]
+            expected={shader_bridge.canonical(m["wsmodel_pack_path"]) for m in manifest["meshes"].values()
+                      if m["material_id"]==mid}
+            if any(e.get('custom_material_id')==mid for e in manifest.get('particle_emitters',[])):
+                expected.add(shader_bridge.canonical(spec['pack_path']))
+            def matched(scene):
+                return {shader_bridge.canonical(ws) for ws,item in scene.items()
+                        if item["material"]==shader_bridge.canonical(spec["pack_path"])
+                        and item["shader"].rsplit("/",1)[-1]==row["shader"]+".xml.shader"
+                        and item["private"]==(row["bridge"]=="private") and item["visible_draws"]>0}
+            if expected and all(expected<=matched(scene) for scene in evidence):
+                row["l2"]="RENDERED_UNCALIBRATED"
+            else:
+                row["l2"]="UNRESOLVED"
+                if not any(row["shader"]+".xml.shader" in msg for msg in omissions):
+                    omissions.append(f"No complete L2 evidence: {mid} ({row['shader']})")
+    for mid,row in bridge_profiles.items():
+        material_routes[mid]["l2"]=row["l2"]
+    artifacts.update(rendered)
     artifacts.update(l3_artifacts)
-
-    omissions=[]
-    if not args.l3_only:
-        with open(out_tel,encoding="utf8") as f: omissions=json.load(f)["omissions"]
+    staged_only=bool(bridge_profiles or telemetry.get('lrci'))
+    for row in material_routes.values():
+        if row['shader']=='wh3_rigid_baked_fluid_simulation':
+            staged_only=True
+            reports=[e for e in telemetry.get('lrci',{}).values()
+                     if e['material']==shader_bridge.canonical(row['material']) and e['visible_draws']]
+            row['l2']='RENDERED_UNCALIBRATED' if reports else 'NOT_SEEN'
+    profiles = telemetry.get("native_profiles", [])
+    if profiles:
+        print("[L2] Native shader variants require in-engine calibration:", ", ".join(profiles))
     signoff = {
+        "native_profiles": profiles,
+        "material_routes":material_routes,
+        "shader_bridge": bridge_profiles,
+        "lrci":telemetry.get("lrci",{}),
+        "needs_game_calibration": None if args.l3_only else bool(profiles or staged_only),
         "effect_id": eff_id,
+        "l2_recipe": None if skip_video else capture,
+        "temporal_sampling": sampling,
+        "sandbox_pack": os.path.abspath(sandbox_pack) if args.keep_sandbox_pack else None,
         "ir_dir": os.path.abspath(args.ir),
         "verified_host_scenes":host_evidence,
         "archetype": manifest["archetype"],
@@ -246,22 +264,35 @@ def main():
         "camera":args.cam_mode,"width":args.width,"height":args.height,"supersample":args.supersample,
         "l1_ir_status": "PASS",
         "l1_pack_status": "PASS",
-        "l2_preview_status": "SKIPPED_L3_ONLY" if args.l3_only else ("PARTIAL" if omissions else "PASS"),
+        "l2_preview_status": "SKIPPED_BRIDGE_ONLY" if args.bridge_only else "SKIPPED_L3_ONLY" if args.l3_only else ("PARTIAL" if omissions else "RENDERED_UNCALIBRATED" if staged_only else "PASS"),
         "omissions":omissions,
         "l3_sandbox_ready": bool(l3_artifacts),
         "artifacts": artifacts,
         "target_mod_pack_modified": False,
-        "next_step": "Review video_mp4 + diagnostic_strip_png (and optionally test l3_sandbox_pack in AssetEditor/Terry). When approved, invoke wh3-vfx-bake-pack (bake_from_ir.py) to bake into target MOD .pack.",
+        "next_step": ("Sandbox only. Review per-material L2 evidence, resolve omissions and calibrate in engine." if staged_only else ("Not eligible for strict replay; fix omissions or preview again with --keep-sandbox-pack."
+                      if omissions or args.l3_only or not args.keep_sandbox_pack or sampling["undersampled"] else
+                      "Review all outputs. Only after approval, bake with --review-signoff and a separate empty work directory.")),
     }
+    if bridge_profiles:
+        import authored_programs as ap
+        if (signoff["l2_preview_status"]=="RENDERED_UNCALIBRATED" and signoff["sandbox_pack"]
+                and not sampling["undersampled"] and not l3_alias_key
+                and all(ap.builtin(manifest["materials"][mid]) for mid in bridge_profiles)):
+            signoff["next_step"]=("Inspect L2 footage; iterate offline. After approval, replay with "
+                "--authored-candidate into a NEW *.l3_candidate.pack for a single combined final L3. Not release.")
+    if profiles and not bridge_profiles:
+        signoff["next_step"] = "Review these native routes in engine before production use. " + signoff["next_step"]
     signoff_path = os.path.join(out_dir, f"{eff_id}_preview_signoff.json")
     with open(signoff_path, "w", encoding="utf-8") as f:
         json.dump(signoff, f, indent=2, ensure_ascii=False)
 
+    if bridge_profiles:
+        print(f"[Bridge] {len(bridge_profiles)} sandbox-only materials. No release or L2 signoff.")
     print("\n=== STAGE-1 PREVIEW COMPLETE (ZERO MOD PACK MODIFIED) ===")
-    if not args.l3_only:
-        print(f"  L2 Preview Video : {out_video}")
-        print(f"  L2 QA Sheet      : {out_sheet}")
-        print(f"  L2 Diag Strip    : {out_diag}")
+    if not skip_video:
+        print(f"  L2 Preview Video : {rendered['video_mp4']}")
+        print(f"  L2 QA Sheet      : {rendered['qa_sheet_png']}")
+        print(f"  L2 Diag Strip    : {rendered['diagnostic_strip_png']}")
     if "l3_sandbox_pack" in l3_artifacts:
         print(f"  L3 Sandbox Pack  : {l3_artifacts['l3_sandbox_pack']}")
         print(f"  L3 Launch Guide  : {l3_artifacts['l3_launch_guide_txt']}")

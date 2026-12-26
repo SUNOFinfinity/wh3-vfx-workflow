@@ -22,7 +22,7 @@ CA 角色模型空间为右手、Y-up、单位米。保留资产的原 X/Z 符�
 
 | 条件 | 处理 |
 |---|---|
-| MaximumParticles=1 | 严格 EmLife < PLife。无载体旋转动画时 EmLife ≤ min(0.05 s, 0.4 × PLife)；有 EmitterOrientation 动画时 ≤ PLife − 0.15 s。取该质量档的最大发射器/最小粒子寿命。单发 wrapper 必须明确 infinite_life=false。循环用 `--looping --tail 秒数` 限定观察窗。 |
+| MaximumParticles=1 | 严格 EmLife < PLife。按共享 vfx_stability.max_window 校验。普通窗口不超过 75 ms，且至少提前 min(18 ms, 22% × PLife) 结束；有旋转动画且 PLife ≥ 90 ms 时，提前量为 4% × PLife（限制在 12–150 ms）。取该质量档的最大发射器/最小粒子寿命。单发 wrapper 必须明确 infinite_life=false。循环用 `--looping --tail 秒数` 限定观察窗。 |
 | 已生成的 continuous_rigid 要走复杂轨迹 | EmitterPosition 只在出生时采样；不得用多关键帧拖动同一刚体。首选真实骨 tracking；网格内相对运动用 AnimFile。多粒子在不同位置出生则是另一种用途。 |
 | LOCAL_SPACE_POSITION_ROTATION + 偏心位置 + 载体旋转 | 会绕载体原点产生力臂。自转移到 ParticleOrientation/ParticleSpin；需要偏心几何时中心化 pivot 或动画驱动。 |
 | 不透明遮罩与透明发光刚体叠层 | 对实际成对的层使用重复的 `--sort-pair 遮罩ID:发光ID`；校验有效枢轴重合且材质显式 sort_override 递增。单组已识别原版黑底可自动配对；复杂材质按设计显式声明。 |

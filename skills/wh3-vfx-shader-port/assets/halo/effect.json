@@ -1,0 +1,13 @@
+{
+  "duration": 1.2,
+  "layers": [
+    {
+      "source": "halo.hlsl",
+      "alpha": "premultiplied"
+    },
+    {
+      "source": "core.frag",
+      "alpha": "additive_premul"
+    }
+  ]
+}

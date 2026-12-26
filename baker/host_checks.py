@@ -1,14 +1,17 @@
-"""Validate only explicitly declared host scenes. The caller supplies a read-only baseline."""
+"""Read-only checks for battle entities and explicitly declared host scenes."""
 from pathlib import Path
 import json,subprocess,shutil
 from baker_config import CSC_CODEC_PATH,WH3_DATA_DIR
 from pfh5 import PFH5Pack
 from vanilla_index import VanillaIndex
+from battle_entity_check import inspect_entities
 
 def check_hosts(manifest,baseline=None):
+    custom=PFH5Pack(baseline) if baseline else None
+    if custom:
+        inspect_entities(custom, preflight=True).require()
     declared=[w for w in manifest['host_binding']['wrappers'] if w.get('host_csc')]
     if not declared:return []
-    custom=PFH5Pack(baseline) if baseline else None
     db=VanillaIndex([Path(WH3_DATA_DIR)/n for n in ('data_bl.pack','data.pack','data_maps.pack')]);found={}
     try:
         for wrapper in declared:
@@ -24,4 +27,3 @@ def check_hosts(manifest,baseline=None):
             if key not in found[path]:raise ValueError(f"{path}: VFX_ELEMENT references {found[path]}, expected {key}")
     finally:db.close()
     return found
-

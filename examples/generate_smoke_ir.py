@@ -57,6 +57,8 @@ def make_decal_ring(path: Path, size: int = 256) -> None:
 
 
 def build_smoke_ir(out_dir: Path) -> None:
+    from pfh5 import guard_output
+    out_dir = guard_output(out_dir)
     tex_dir = out_dir / "textures"
     tex_dir.mkdir(parents=True, exist_ok=True)
     make_radial_glow(tex_dir / "smoke_glow.png", 256)

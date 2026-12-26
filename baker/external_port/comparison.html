@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shader Port · 同帧对照</title><style>
+*{box-sizing:border-box}body{background:#11151b;color:#e8ebf0;font:16px/1.55 "Microsoft YaHei UI",sans-serif;margin:0}main{max-width:1440px;margin:auto;padding:3vw}header,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}small,output{font:14px monospace;color:#e9b469}h1{font-size:clamp(22px,3vw,34px);margin:8px 0 14px}p{color:#bac4d1}section{display:grid;grid-template-columns:1fr 1fr;gap:12px}figure{margin:0;position:relative}img{width:100%;display:block}figcaption{position:absolute;left:12px;top:12px;background:#09101ad9;padding:5px 12px;font-size:14px}button{font:inherit;border:1px solid #455363;color:#dce7f4;background:#1f2933;border-radius:5px;cursor:pointer;padding:6px 15px}button[aria-current=true]{background:#efc789;color:#211a10}button:focus-visible{outline:2px solid #fff}nav{margin:18px 0}a{color:#efc789}@media(max-width:620px){section{grid-template-columns:1fr}}
+</style><main><small>SHADER PORT　 /　FRAME REVIEW</small><header><h1>原始画面与 L2 对照</h1><output id="key"></output></header>
+<section><figure><img id="src" alt="来源帧"><figcaption>源画面</figcaption></figure><figure><img id="dst" alt="L2 同时刻回读"><figcaption>L2　·　沙箱包</figcaption></figure></section>
+<nav id="nav" aria-label="时间采样"></nav><p id="note"></p><a href="l2.png">查看双机位全时相图</a></main>
+<script>
+const d=__DATA__,get=id=>document.getElementById(id);get('key').textContent=d.key;let current=0;
+function show(i){current=i;get('src').src='reference_'+i+'.png';get('dst').src='frame_'+i+'.png';
+[...get('nav').children].forEach((b,n)=>b.setAttribute('aria-current',n===i));const v=d.frames[i];
+get('note').textContent=(d.mode==='uv-plane'?'正交 UV 平面':'L2 自动构图，未匹配源相机')+'　·　HDR 峰值 '+v.peak+'　·　泛光覆盖 '+v.bloom+'%　·　按 ← → 切换时刻'}
+d.frames.forEach((v,i)=>{const b=document.createElement('button');b.textContent=v.t.toFixed(3)+' s';b.onclick=()=>show(i);get('nav').append(b)});
+document.onkeydown=e=>{if(['ArrowLeft','ArrowRight'].includes(e.key))show((current+d.frames.length+(e.key==='ArrowLeft'?-1:1))%d.frames.length)};show(Math.floor(d.frames.length/2))
+</script></html>

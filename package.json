@@ -1,0 +1,7 @@
+{
+  "name": "wh3-vfx-workflow",
+  "private": true,
+  "description": "Optional offline WebGL capture for trusted self-contained pages",
+  "engines": { "node": ">=20" },
+  "dependencies": { "playwright-core": "1.62.1" }
+}

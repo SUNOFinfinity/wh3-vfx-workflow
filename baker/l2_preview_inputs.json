@@ -1,0 +1,96 @@
+{
+  "rigid_lava": {
+    "texture_slots": {
+      "t_xml_rock_base_colour": "commontextures/lava_rock_base_colour.dds"
+    }
+  },
+  "vfx_water_wave": {
+    "texture_slots": {
+      "t_xml_foam_texture": "vfx/textures/water_foam_02_greyscale_diffuse.dds"
+    }
+  },
+  "wh3_vfx_weighted2_deferred_alpha_flow": {
+    "texture_slots": {
+      "t_xml_extra_alpha_mask": "commontextures/default_white.dds"
+    },
+    "parameters": {
+      "flow_power": 0.07,
+      "flow_speed": 0.8,
+      "light_colour": [
+        0.8,
+        1.0,
+        1.0
+      ],
+      "dark_colour": [
+        0.15,
+        0.25,
+        0.5
+      ]
+    }
+  },
+  "wh3_vfx_weighted4_deferred_alpha_flow": {
+    "texture_slots": {
+      "t_xml_extra_alpha_mask": "commontextures/default_white.dds"
+    },
+    "parameters": {
+      "flow_power": 0.07,
+      "flow_speed": 0.8,
+      "light_colour": [
+        0.8,
+        1.0,
+        1.0
+      ],
+      "dark_colour": [
+        0.15,
+        0.25,
+        0.5
+      ]
+    }
+  },
+  "vfx_rigid_emissive_terrain_blend": {
+    "parameters": {
+      "emissive_tint": [
+        1.0,
+        0.45,
+        0.1
+      ]
+    },
+    "texture_slots": {
+      "t_xml_base_colour": "commontextures/lava_rock_base_colour.dds",
+      "t_xml_emissive_mask": "commontextures/default_noise3.dds",
+      "t_xml_emissive_diffuse_alpha": "commontextures/default_white.dds"
+    }
+  },
+  "wh3_vfx_custom_decal_2": {
+    "parameters": {
+      "mask_2_power": 0.2,
+      "mask_1_power": 0.25
+    },
+    "texture_slots": {
+      "t_xml_mask_2": "commontextures/default_white.dds"
+    }
+  },
+  "vfx_soulpanning": {
+    "parameters": {
+      "fresnel_power": 2.0,
+      "fresnel_bias": 0.0
+    }
+  },
+  "fx_premultiply_animated_uvs_one_shot": {
+    "parameters": {
+      "Emission": 15.0,
+      "global_mask_tiling": [
+        1.0,
+        1.0
+      ],
+      "global_mask_direction": [
+        0.0,
+        0.25
+      ],
+      "diffuse_power": 1.0
+    },
+    "texture_slots": {
+      "t_xml_global_opacity": "commontextures/default_white.dds"
+    }
+  }
+}

@@ -15,7 +15,10 @@ def boolean(s):
  if str(s).lower() not in ('true','false'):raise argparse.ArgumentTypeError('Use true or false')
  return str(s).lower()=='true'
 def digest(path):
- with Path(path).open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+ h=hashlib.sha256()
+ with Path(path).open('rb') as f:
+  for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+ return h.hexdigest()
 def run(a):
  initial_digest=digest(a.pack)
  d=guard_output(a.out_dir);d.mkdir(parents=True,exist_ok=True);npz=Path(a.motion);m=json.loads(npz.with_name('action_motion.json').read_text('utf8'))
@@ -111,6 +114,12 @@ def run(a):
  sandbox_digest=digest(a.pack)
  if sandbox_digest!=initial_digest:raise ValueError('Sandbox changed during rendering')
  result=dict(verified_scope='motion, trigger time and spatial registration',l3_only=['EFFECT end/playback lifetime and transitions','blends, sync kills and unit shader lighting'],engineering_gates=gate,model=(actor.skin.info if actor else None),scale_source=m.get('scale_source'),guides=guides,sandbox_sha256=sandbox_digest,status='PARTIAL' if missing or peak<=0 else 'PASS',omissions=missing,peak_changed_pixels=peak,peak_time=peak_t,frames=N,environment=a.env,wrapper=a.wrapper,sandbox=str(Path(a.pack).resolve()),motion=str(npz.resolve()),anim=m['anim'],meta=m['meta'],anim_sha256=m['anim_sha256'],bind_sha256=m['bind_sha256'],bone=idx,bone_name=a.attach_bone,tracking=a.tracking,start=start,end=end,offset_pos=a.offset_pos,offset_rot=a.offset_rot,unit_scale=m['unit_scale'],frame_log=rec)
+ from workflow_shaders import review_inputs
+ result['shader_review']=review_inputs(rr,es,cache)
+ for key,draw in result['shader_review']['lrci'].items():
+  if not draw['visible_draws']:missing.append('No LRCI output: '+key)
+ if missing:result['status']='PARTIAL'
+ elif result['shader_review']['sandbox_only']:result['status']='RENDERED_UNCALIBRATED'
  dump(d/'action_review.json',result);print(result['status'],N,'frames; peak changed pixels:',peak,'; omissions:',missing)
 if __name__=='__main__':
  p=argparse.ArgumentParser(description=__doc__)
@@ -120,5 +129,3 @@ if __name__=='__main__':
  p.add_argument('--fps',type=int,default=24);p.add_argument('--width',type=int,default=640);p.add_argument('--height',type=int,default=360);p.add_argument('--env',choices=l2.ENV_NAMES,default='daylight')
  p.add_argument('--model',help='actor_model.npz exported for this skeleton/scale');p.add_argument('--guides',type=boolean,help='show bones over the model (default off with model, on otherwise)');p.add_argument('--looping',action='store_true');p.add_argument('--sort-pair',action='append',default=[],metavar='MASK:GLOW')
  p.add_argument('--camera-dir',type=triple,default=[.9,.21,.65]);p.add_argument('--camera-distance',type=float,default=1.30);p.add_argument('--tail',type=float);run(p.parse_args())
-
-

@@ -1,33 +1,19 @@
-<#
-.SYNOPSIS
-    Removes wh3-vfx-workflow skills from Codex and clears the WH3_VFX_BAKER user env var.
-#>
 [CmdletBinding()]
-param(
-    [string]$SkillsDir = (Join-Path $HOME '.codex\skills')
-)
-
+param([string]$SkillsDir = '', [switch]$Isolated)
 $ErrorActionPreference = 'Stop'
-$SkillNames = @(
-    'wh3-vfx-author-preview',
-    'wh3-vfx-bake-pack',
-    'wh3-action-vfx-from-pack',
-    'vfx-art-direction'
-)
-
+. (Join-Path $PSScriptRoot 'skill_deployment.ps1')
+$removed = 0
 foreach ($name in $SkillNames) {
     $dst = Join-Path $SkillsDir $name
-    if (Test-Path -LiteralPath $dst) {
-        Remove-Item -LiteralPath $dst -Recurse -Force
-        Write-Host "Removed skill: $dst" -ForegroundColor Yellow
+    if (!(Test-Path -LiteralPath $dst)) { continue }
+    if (!(Test-OwnedSkill $dst)) {
+        Write-Warning "Kept unrelated or unmarked skill: $dst"
+        continue
     }
+    Save-Skill $name
+    $removed++
 }
-
-$BakerDir = Join-Path $PSScriptRoot 'baker'
-$current = [Environment]::GetEnvironmentVariable('WH3_VFX_BAKER', 'User')
-if ($current -eq $BakerDir) {
-    [Environment]::SetEnvironmentVariable('WH3_VFX_BAKER', $null, 'User')
-    Write-Host "Cleared user environment variable WH3_VFX_BAKER" -ForegroundColor Yellow
+if (!$Isolated -and $removed -and [Environment]::GetEnvironmentVariable('WH3_VFX_BAKER','User') -eq $BakerDir) {
+    [Environment]::SetEnvironmentVariable('WH3_VFX_BAKER',$null,'User')
 }
-
-Write-Host "Uninstall complete. Local repository files were kept intact." -ForegroundColor Green
+Write-Host "Uninstalled $removed skills. Local environment, configuration and projects kept."

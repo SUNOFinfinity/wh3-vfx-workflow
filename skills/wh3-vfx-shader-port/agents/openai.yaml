@@ -1,0 +1,4 @@
+interface:
+  display_name: "战锤3 · 外部特效移植"
+  short_description: "先提取并编译外部 Shader，再烘焙整套特效并回读 L2 同帧对照"
+  default_prompt: "使用 $wh3-vfx-shader-port 先移植这个外部特效的 Shader，再烘焙特效，检查 L2 回读和源画面，不写入 MOD。"

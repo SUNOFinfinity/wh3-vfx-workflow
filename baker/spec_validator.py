@@ -6,18 +6,22 @@ Modes:
      and manifest.schema.json before baking.
   2. --pack <pack_path> --wrappers <vfx_key1,vfx_key2,...>
      Performs strict binary readback verification on a compiled PFH5 .pack:
+       - battle_entities.entity_effects junctions and their nonempty effect references
        - RMV2 v7 header & Group0 pivot_xyz == (0,0,0) at ghdr[628:640]
        - .wsmodel / .xml.material / .dds full asset closure
        - BC7 DDS texconv decode resolution (>=256 for decals/opticals) & zero-border leak check
        - VFX XML 40-emitter paging, 3-tier quality sync, wrapper<->library 100% reachability
        - Curve keyframe budget (<=28 warn/<=60 hard), ParticleScale<=30, velocity_stretch_cap hygiene
        - Decal render_pass / pre_multiplied_alpha / ps_lighting pairing
+  3. --pack <pack_path> --entities-only
+     Check only the battle-load links after separate DB/host edits.
 
 Exit code: 0 on PASS, 1 on FAIL (any ERROR).
 """
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
@@ -31,12 +35,17 @@ import baker_config  # retains the configured DLL search handle
 import numpy as np
 from PIL import Image
 
+import vfx_stability as stability
 from dds_compiler import TEXCONV_PATH, audit_dds_border
 from pfh5 import PFH5Pack, norm_pack_path
+from battle_entity_check import inspect_entities
 from vfx_xml_compiler import parse_wh3_vfx_xml
 
 from baker_config import WH3_DATA_DIR
+import native_vfx_profiles as profiles
+
 ROUTE_A_SHADERS = {
+    *profiles.SHADERS,
     "shaders/wh3_vfx_distortion_mesh.xml.shader",
     "shaders/vfx_rigid_unlit_emissive_fresnel.xml.shader",
     "shaders/wh_vfx_mesh_vertex_anim.xml.shader",
@@ -194,6 +203,10 @@ def validate_ir(ir_dir: str) -> AuditReport:
         rep.error("SCHEMA_ARCHETYPE", f"Unknown archetype={arch!r}; expected one of {sorted(VALID_ARCHETYPES)}")
 
     meta = m.get("meta", {})
+    for key in ("effect_id", "prefix"):
+        value = meta.get(key)
+        if not isinstance(value, str) or not value or any(c in value for c in "/\\:\0") or value in (".",".."):
+            rep.error("SCHEMA_META_KEY", f"Unsafe meta.{key}: expected a single filename component")
     for mk in ("effect_id", "prefix", "duration_sec"):
         if mk not in meta:
             rep.error("SCHEMA_META_KEY", f"meta missing '{mk}'")
@@ -221,7 +234,15 @@ def validate_ir(ir_dir: str) -> AuditReport:
     materials = m.get("materials", {})
     meshes = m.get("meshes", {})
 
+    mesh_users={}
+    for em in m.get("rigid_emitters",[]):
+        mesh_users.setdefault(em.get("mesh_id"),[]).append(em)
+    try: stability.schedule(m)
+    except (KeyError,TypeError,IndexError,ValueError) as exc:
+        rep.error("CONTINUITY_TRACK",str(exc))
+    decal_textures={em.get("texture_id") for em in m.get("decal_emitters",[])}
     # 1. Validate textures
+    tex_rgb_at_alpha0: dict[str, tuple[float, bool]] = {}
     for tid, tspec in textures.items():
         sp = os.path.join(ir_dir, tspec.get("source_path", ""))
         usage = tspec.get("usage", "")
@@ -244,18 +265,37 @@ def validate_ir(ir_dir: str) -> AuditReport:
             rep.error("TEX_NONFINITE", "Texture contains NaN/Inf values", tid)
             continue
 
-        if usage in ("decal_emissive", "decal_scorch", "particle_optical"):
+        if tid in decal_textures:
+            issue=stability.texture_error(arr,tspec)
+            if issue:rep.error("GROUND_BORDER",issue,tid)
+        if usage in ("decal_emissive", "decal_scorch", "particle_optical", "particle_flipbook"):
             h, w = arr.shape[:2]
             t_sz = tspec.get("target_size", [w, h])
             eff_w, eff_h = int(t_sz[0]), int(t_sz[1])
+            if fmt != "BC7_UNORM_SRGB":
+                rep.error(
+                    "PARTICLE_DIFFUSE_FORMAT",
+                    f"{usage} MUST use BC7_UNORM_SRGB (got {fmt!r}) — Warhammer3.exe 0x1a6b5cc rejects mixed diffuse Texture2DArray formats!",
+                    tid,
+                )
             if eff_w < 256 or eff_h < 256:
                 rep.error("TEX_LOW_RES", f"{usage} target size {eff_w}x{eff_h} < 256x256 (causes Minecraft blockiness!)", tid)
+            elif eff_w != eff_h or eff_w not in (512, 1024, 2048):
+                rep.warn(
+                    "TEX_DIFFUSE_BUCKET_PROMOTE",
+                    f"{usage} target_size {eff_w}x{eff_h} is outside WH3's 3-bucket diffuse set {{512,1024,2048}} (Warhammer3.exe 0x1a6b5d1); baker will auto-promote to square {{512,1024,2048}}.",
+                    tid,
+                )
             if w < 128 or h < 128:
                 rep.warn("TEX_SMALL_SRC", f"Source {w}x{h} is small for {usage}; prefer >=256 native synthesis", tid)
-            if tspec.get("require_zero_border", True) and arr.ndim == 3 and arr.shape[2] >= 4:
+            if usage != "particle_flipbook" and tspec.get("require_zero_border", True) and arr.ndim == 3 and arr.shape[2] >= 4:
                 border_a = np.concatenate([arr[0, :, 3], arr[-1, :, 3], arr[:, 0, 3], arr[:, -1, 3]])
                 if float(np.max(border_a)) > 0.01:
                     rep.error("TEX_BORDER_LEAK", f"Non-tileable {usage} has border alpha max={float(np.max(border_a)):.3f} > 0.01", tid)
+            if arr.ndim == 3 and arr.shape[2] >= 4:
+                low_a = arr[:, :, 3] < 0.02
+                rgb_a0 = float(np.mean(arr[low_a, :3])) if np.any(low_a) else 0.0
+                tex_rgb_at_alpha0[tid] = (rgb_a0, bool(tspec.get("premultiply_alpha", False)))
 
         # Non-power-of-two 2D texture check (ensures consistent DX11 & L2 mipmap chains)
         if usage not in ("vectorfield_3d", "vat_position_2d", "vat_normal_2d","vat_uv_2d") and arr.ndim >= 2:
@@ -276,14 +316,37 @@ def validate_ir(ir_dir: str) -> AuditReport:
         if usage == "decal_scorch" and not tspec.get("premultiply_alpha", False):
             rep.warn("TEX_SCORCH_PREMUL", "decal_scorch should enable premultiply_alpha=true for DEFERRED_DECAL", tid)
 
-        if usage in ("vectorfield_3d",) and fmt != "A16B16G16R16F_3D":
-            rep.error("TEX_VF_FORMAT", f"vectorfield_3d must use A16B16G16R16F_3D, got {fmt}", tid)
+        if usage in ("vectorfield_3d",):
+            if fmt != "A16B16G16R16F_3D":
+                rep.error("TEX_VF_FORMAT", f"vectorfield_3d must use A16B16G16R16F_3D, got {fmt}", tid)
+            if arr.ndim != 4 or arr.shape[3] != 3:
+                rep.error("TEX_VF_SHAPE", f"vectorfield_3d must have shape [D,H,W,3], got {tuple(arr.shape)}", tid)
+            elif not (arr.shape[0] == arr.shape[1] == arr.shape[2] and arr.shape[0] in (8, 16, 32)):
+                rep.warn("TEX_VF_RESAMPLE", f"vectorfield_3d shape {tuple(arr.shape[:3])} is not a WH3 cube in {{8,16,32}} (baker will trilinearly resample; WH3 rejects dims < 8)", tid)
         if usage in ("vat_position_2d", "vat_normal_2d","vat_uv_2d") and fmt != "A32B32G32R32F_2D":
             rep.error("TEX_VAT_FORMAT", f"{usage} must use A32B32G32R32F_2D, got {fmt}", tid)
 
     # 2. Validate materials
     for mat_id, mspec in materials.items():
         shader = mspec.get("shader", "")
+        if "bridge" in mspec:
+            import shader_bridge
+            try:
+                shader_bridge.validate_binding(mat_id,mspec,m)
+                shader_bridge.material(mat_id,mspec,{k:v["pack_path"] for k,v in textures.items()},ir_dir)
+            except (OSError,ValueError,TypeError,KeyError,ET.ParseError,struct.error) as exc:
+                rep.error("BRIDGE_MATERIAL",str(exc),mat_id)
+            continue
+        if "shader_bundle" in mspec:
+            rep.error("BRIDGE_MATERIAL","shader_bundle requires bridge=private",mat_id)
+        if shader in profiles.TEMPLATES:
+            try:
+                profiles.material(mat_id,mspec,{k:v["pack_path"] for k,v in textures.items()})
+            except (ValueError,TypeError,KeyError,ET.ParseError) as exc:
+                rep.error("NATIVE_MATERIAL",str(exc),mat_id)
+            continue
+        if any(k in mspec for k in ("stock_material","texture_slots","parameters")):
+            rep.error("NATIVE_MATERIAL","Native fields on legacy material would be ignored",mat_id)
         if shader == "vfx_rigid_unlit_emissive_fresnel" and (mspec.get("glow_strength") != 0 or mspec.get("glow_colour") != [0,0,0]):
             rep.error("MAT_UNSUPPORTED_UNLIT_PROFILE", "Only the audited zero-tint/zero-emissive profile is supported", mat_id)
         if shader == "wh3_vfx_distortion_mesh" and mspec.get("depth_fade_distance", 2.) <= 0:
@@ -321,8 +384,16 @@ def validate_ir(ir_dir: str) -> AuditReport:
 
     # 3. Validate meshes
     for mesh_id, mspec in meshes.items():
+        if materials.get(mspec.get("material_id"),{}).get("shader")==profiles.FLOW:
+            rep.error("CUSTOM_PARTICLE_ON_MESH","Use particle_emitters.custom_material_id, not a WSModel",mesh_id)
         if mspec.get("material_id") not in materials:
             rep.error("MESH_MISSING_MAT", f"References unknown material_id '{mspec.get('material_id')}'", mesh_id)
+        if "stock_wsmodel" in mspec:
+            import shader_bridge
+            try:shader_bridge.host(mspec,m)
+            except (OSError,ValueError,KeyError,TypeError,ET.ParseError) as exc:
+                rep.error("BRIDGE_HOST",str(exc),mesh_id)
+            continue
         npz_path = os.path.join(ir_dir, mspec.get("source_npz", ""))
         if not os.path.isfile(npz_path):
             rep.error("MESH_MISSING_NPZ", f"Source mesh missing: {npz_path}", mesh_id)
@@ -344,6 +415,12 @@ def validate_ir(ir_dir: str) -> AuditReport:
             continue
         if not (np.all(np.isfinite(verts)) and np.all(np.isfinite(norms)) and np.all(np.isfinite(uvs))):
             rep.error("MESH_NONFINITE", "Mesh arrays contain NaN/Inf", mesh_id)
+        if verts.ndim==2 and verts.shape[1]==3:
+            bounds=(verts.min(0),verts.max(0))
+            for e in mesh_users.get(mesh_id,[]):
+                shader=materials.get(meshes[mesh_id].get("material_id"),{}).get("shader","")
+                issue=stability.mesh_risk(e,bounds,shader)
+                if issue:rep.error("GROUND_MESH",issue,e.get("name"))
         if int(np.max(inds)) >= verts.shape[0] or int(np.min(inds)) < 0:
             rep.error("MESH_INDEX_OOB", "Triangle indices out of vertex range", mesh_id)
             continue
@@ -485,8 +562,31 @@ def validate_ir(ir_dir: str) -> AuditReport:
             rep.error("EMITTER_UNKNOWN_WRAPPER", f"Unknown wrapper_vfx_key '{wk}'", name)
         else:
             total_emitters_per_wrapper[wk] += 1
-        if em.get("texture_id") not in textures:
+        if "custom_material_id" in em:
+            try: profiles.validate_particle(em,materials)
+            except (ValueError,TypeError) as exc:rep.error("CUSTOM_PARTICLE_BINDING",str(exc),name)
+        elif em.get("texture_id") not in textures:
             rep.error("PARTICLE_UNKNOWN_TEX", f"Unknown texture_id '{em.get('texture_id')}'", name)
+        elif bool(em.get("pre_multiplied_alpha", False)):
+            tid_p = em.get("texture_id")
+            rgb_a0, is_premul_tex = tex_rgb_at_alpha0.get(tid_p, (0.0, False))
+            if (not is_premul_tex) and rgb_a0 > 0.05:
+                rep.error(
+                    "PMA_STRAIGHT_ALPHA_SQUARE_BUG",
+                    f"pre_multiplied_alpha=true paired with straight-alpha texture '{tid_p}' (mean RGB={rgb_a0:.3f} where alpha<0.02, premultiply_alpha=false) — WH3 fx_particle_vfx_main PS L286 excess=saturate(rgb-a) renders every particle as a SOLID COLORED SQUARE! Set pre_multiplied_alpha=false (or premultiply_alpha=true).",
+                    name,
+                )
+        if em.get("vectorfield_texture_id"):
+            if em["vectorfield_texture_id"] not in textures:
+                rep.error("PARTICLE_UNKNOWN_VF_TEX", f"Unknown vectorfield_texture_id '{em.get('vectorfield_texture_id')}'", name)
+            vf_str = float(em.get("vectorfield_strength", 0.0))
+            if vf_str > 10.0:
+                rep.warn("VF_STRENGTH_HIGH", f"vectorfield_strength={vf_str:.2f} > 10.0 (WH3 multiplies by 30.0 -> {vf_str*30.0:.0f} m/s^2! Vanilla p50=0.10, p90=0.93)", name)
+            vf_tight = float(em.get("vectorfield_tightness", 0.0))
+            if vf_tight > 0.35:
+                rep.warn("VF_TIGHTNESS_HIGH", f"vectorfield_tightness={vf_tight:.2f} > 0.35 — WH3 runs lerp(vel, vf_dir*|vel|, tightness) at 60Hz, erasing particle spread and collapsing streams into 1D laser/Belial beams! Prefer 0.0..0.15.", name)
+        if bool(em.get("overlay_colour", False)) and float(em.get("colour_multiplier", 1.0)) > 1.5:
+            rep.warn("OVERLAY_COLOUR_HDR", "overlay_colour=true on HDR particle washes white texture cores to pure white!", name)
         cap = float(em.get("velocity_stretch_cap", 0.0))
         if cap > 14.0:
             rep.error("PARTICLE_STRETCH_CAP", f"velocity_stretch_cap={cap} > 14.0 (risks screen-spanning laser spikes!)", name)
@@ -503,12 +603,24 @@ def validate_ir(ir_dir: str) -> AuditReport:
         if em.get("texture_id") not in textures:
             rep.error("DECAL_UNKNOWN_TEX", f"Unknown texture_id '{em.get('texture_id')}'", name)
         rp = em.get("render_pass")
+        if em.get("texture_id") in textures and rp in stability.DECALS:
+            issue=stability.decal_error(em,textures[em["texture_id"]])
+            if issue:rep.error("GROUND_TEXTURE",issue,name)
         premul = bool(em.get("pre_multiplied_alpha"))
         keep_lit = bool(em.get("keep_ps_lighting"))
         if rp == "DEFERRED_DECAL" and (not premul or not keep_lit):
             rep.error("DECAL_SCORCH_PAIRING", "DEFERRED_DECAL (dark scorch) MUST set pre_multiplied_alpha=true and keep_ps_lighting=true", name)
         if rp == "DEFERRED_DECAL_EMISSIVE" and premul:
-            rep.warn("DECAL_EMISSIVE_PAIRING", "Premultiplied emissive decal: verify texture was authored for this pairing", name)
+            tid_d = em.get("texture_id")
+            rgb_a0, is_premul_tex = tex_rgb_at_alpha0.get(tid_d, (0.0, False))
+            if (not is_premul_tex) and rgb_a0 > 0.05:
+                rep.error(
+                    "PMA_STRAIGHT_ALPHA_SQUARE_BUG",
+                    f"DEFERRED_DECAL_EMISSIVE sets pre_multiplied_alpha=true on straight-alpha texture '{tid_d}' (mean RGB={rgb_a0:.3f} where alpha<0.02) — renders solid colored square!",
+                    name,
+                )
+            else:
+                rep.warn("DECAL_EMISSIVE_PAIRING", "Premultiplied emissive decal: verify texture was authored for this pairing", name)
         for ck in ("radius_curve", "colour_curve", "alpha_curve"):
             check_curve(em.get(ck), ck, name)
 
@@ -533,14 +645,25 @@ def _load_vanilla_lookup():
     return VanillaIndex(game_packs())
 
 
-def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bool = True) -> AuditReport:
-    rep = AuditReport("PACK_READBACK", os.path.abspath(pack_path))
+def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bool = True, *, bridge_records=None, entities_only=False) -> AuditReport:
+    rep = AuditReport("ENTITY_READBACK" if entities_only else "PACK_READBACK", os.path.abspath(pack_path))
     if not os.path.isfile(pack_path):
         rep.error("PACK_MISSING", f"Pack file not found: {pack_path}")
         return rep
 
     pk = PFH5Pack(pack_path)
-    vanilla_paths = _load_vanilla_lookup()
+    check = inspect_entities(pk)
+    if entities_only or check.entities or check.issues:
+        rep.metrics["battle_entities_checked"] = check.entities
+    for code, item, message in check.issues:
+        rep.error(code, message, item)
+    if entities_only or check.issues:
+        return rep
+    if bridge_records:
+        import shader_bridge
+        vanilla_paths=shader_bridge.resources()
+    else:
+        vanilla_paths = _load_vanilla_lookup()
 
     def exists_anywhere(rel: str) -> bool:
         n = norm_pack_path(rel).lower()
@@ -550,10 +673,20 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
     checked_wsmodels: set[str] = set()
     checked_rmv2s: set[str] = set()
     checked_materials: set[str] = set()
+    particle_materials=set()
+    bridged=bridge_records or {}
+    attached=set()
+    checked_vf_dds: set[str] = set()
+    checked_diffuse_dds: set[str] = set()
+    checked_pma_true_diffuse: dict[str, list[str]] = {}
+    pma_ground=set()
+    ground_dds=set()
     non_tileable_dds: set[str] = set()
     total_emitters = 0
     rmv2_pivots_ok = 0
     dds_borders_ok = 0
+    vf_dds_ok = 0
+    diffuse_buckets_ok = 0
 
     # 1. Inspect every requested wrapper and union enabled emitters across wrappers
     lib_to_enabled: dict[str, set[str]] = {}
@@ -750,6 +883,8 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
             if bc is not None:
                 bc_q0 = bc.find("./quality[@value='0']")
                 bc_scan = bc_q0 if bc_q0 is not None else bc
+                overlay_val = ""
+                hdr_bright = 1.0
                 for mod in bc_scan.findall("./modifier"):
                     frag = (mod.get("fragment") or "").lower()
                     if frag == "ps_lighting":
@@ -758,8 +893,56 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
                         p_pma = mod.find("./property[@name='pre_multiplied_alpha']")
                         if p_pma is not None:
                             premul_val = (p_pma.get("value") or "").strip().lower()
+                        p_ov = mod.find("./property[@name='overlay_colour']")
+                        if p_ov is not None:
+                            overlay_val = (p_ov.get("value") or "").strip().lower()
+                    elif frag == "vs_colour":
+                        pc = mod.find("./property[@name='curve_colour']")
+                        if pc is not None and pc.text:
+                            cc_map = parse_ca_curve_string(pc.text.strip())
+                            bpts = cc_map.get("brightness_min") or cc_map.get("brightness_max") or []
+                            if bpts:
+                                hdr_bright = max(abs(v) for _, v in bpts)
+                for mod_all in bc.iter("modifier"):
+                    if mod_all.get("fragment")=="ps_custom_shader":
+                        target=mod_all.find("./property[@name='material']")
+                        path=norm_pack_path(target.get("path","")) if target is not None else ""
+                        if not path or not path.lower().endswith(".xml.material"):
+                            rep.error("PARTICLE_MATERIAL_MISSING","Missing ps_custom_shader material path",ename)
+                        else:
+                            checked_materials.add(path)
+                            particle_materials.add(path.lower())
+                    if (mod_all.get("fragment") or "").lower() == "ps_texture":
+                        p_pma_all = mod_all.find("./property[@name='pre_multiplied_alpha']")
+                        pma_on = (p_pma_all.get("value") or "").strip().lower() == "true" if p_pma_all is not None else False
+                        for tp in list(mod_all.findall("./texture_property")) + list(mod_all.findall("./property")):
+                            if (tp.get("name") or "").lower() == "diffuse":
+                                dp = (tp.get("path") or tp.get("value") or (tp.text or "")).strip()
+                                if dp.lower().endswith(".dds"):
+                                    np_dp = norm_pack_path(dp)
+                                    if pk.has(np_dp):
+                                        checked_diffuse_dds.add(np_dp)
+                                        if pma_on and ename in expected_names:
+                                            checked_pma_true_diffuse.setdefault(np_dp, []).append(ename)
+                if overlay_val == "true" and hdr_bright > 1.5 and ename in expected_names:
+                    rep.warn("OVERLAY_COLOUR_HDR", f"ps_texture overlay_colour=true with HDR brightness={hdr_bright:.2f} washes white texture cores to pure white!", ename)
 
-            if render_pass == "DEFERRED_DECAL":
+            custom_path = ""
+            if bc is not None:
+                custom_prop=bc.find(".//modifier[@fragment='ps_custom_shader']/property[@name='material']")
+                if custom_prop is not None:
+                    custom_path=profiles.canonical(custom_prop.get('path',''))
+            if custom_path in bridged:
+                import shader_bridge
+                profile=shader_bridge.registry().get(bridged[custom_path]["shader"])
+                if not profile or render_pass not in profile["default"]["passes"]:
+                    rep.error("BRIDGE_PARTICLE_PASS","Wrong view for "+custom_path,ename)
+                for tier in ('0','1','2'):
+                    nodes=bc.findall(f"quality[@value='{tier}']/modifier[@fragment='ps_custom_shader']/property[@name='material']")
+                    views=rs.findall(f"property[@name='scene_view_type'][@quality='{tier}']") if rs is not None else []
+                    if len(nodes)!=1 or profiles.canonical(nodes[0].get("path",""))!=custom_path or len(views)!=1 or views[0].get("value")!=render_pass:
+                        rep.error("BRIDGE_QUALITY","Inconsistent material or pass: quality "+tier,ename)
+            elif render_pass == "DEFERRED_DECAL":
                 if premul_val == "false" or not has_ps_lighting:
                     rep.error("DECAL_SCORCH_CONFIG", f"DEFERRED_DECAL requires pre_multiplied_alpha=true & ps_lighting (got premul={premul_val!r}, ps_lighting={has_ps_lighting})", ename)
             elif render_pass == "DEFERRED_DECAL_EMISSIVE":
@@ -774,10 +957,25 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
                 for n in rn.iter()
                 for v in list(n.attrib.values()) + [n.text or ""]
             )
+            if ename in expected_names:
+                if render_pass in stability.DECALS and not custom_path:
+                    problem=stability.xml_decal(em,rs,parse_ca_curve_string)
+                    if problem:rep.error("GROUND_PROJECTION",problem,ename)
+                if max_p==1 and (is_rigid_mesh or render_pass in (*stability.DECALS,"DEFERRED_DYNAMIC_LIGHT")) and p_life>=.044 and em_life<1/30:
+                    rep.error("SPAWN_WINDOW","One-shot spawn window shorter than a 30 Hz tick",ename)
             for root_n in scan_nodes:
                 for p in root_n.iter("property"):
                     pname = p.get("name", "")
+                    pval = (p.get("value") or "").strip()
                     txt = (p.text or "").strip()
+                    if pname == "VectorFieldTexture" and pval:
+                        rep.error("VF_INVALID_PROP_NAME", f"Uses invalid 'VectorFieldTexture' ({pval}) — Warhammer3.exe ONLY reads 'VectorFieldStrId'!", ename)
+                    elif pname == "VectorFieldStrId" and pval:
+                        vfp = norm_pack_path(pval)
+                        if not exists_anywhere(vfp):
+                            rep.error("ASSET_MISSING_VF_DDS", f"Missing VectorFieldStrId DDS '{vfp}'", ename)
+                        elif pk.has(vfp):
+                            checked_vf_dds.add(vfp)
                     if "|" in txt and ":" in txt and ";" in txt:
                         axes = parse_ca_curve_string(txt)
                         axis_peaks = {}
@@ -788,6 +986,14 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
                                 rep.warn("CURVE_OVER_BUDGET", f"{pname}.{ax} has {len(pts)} > 28 spec keys", ename)
                             if pts:
                                 axis_peaks[ax] = max(abs(v) for _, v in pts)
+                        if pname == "VectorFieldStrength" and axis_peaks and ename in expected_names:
+                            mx_vf = max(axis_peaks.values())
+                            if mx_vf > 10.0:
+                                rep.warn("VF_STRENGTH_HIGH", f"VectorFieldStrength={mx_vf:.2f} > 10.0 (WH3 multiplies by 30.0 -> {mx_vf*30.0:.0f} m/s^2! Vanilla p50=0.10, p90=0.93)", ename)
+                        if pname == "VectorFieldTightness" and axis_peaks and ename in expected_names:
+                            mx_vt = max(axis_peaks.values())
+                            if mx_vt > 0.35:
+                                rep.warn("VF_TIGHTNESS_HIGH", f"VectorFieldTightness={mx_vt:.2f} > 0.35 — WH3 60Hz lerp collapses dispersed particles onto a single 1D streamline! Prefer 0.0..0.15.", ename)
                         if pname == "ParticleScale" and is_rigid_mesh and axis_peaks:
                             mx = max(axis_peaks.values())
                             y_peak = max(axis_peaks.get("y_min", 0.0), axis_peaks.get("y_max", 0.0))
@@ -827,6 +1033,10 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
                             if not exists_anywhere(np_dds):
                                 rep.error("ASSET_MISSING_DDS", f"Missing DDS '{np_dds}'", ename)
                             elif pk.has(np_dds):
+                                if render_pass in stability.DECALS and not custom_path:
+                                    non_tileable_dds.add(np_dds)
+                                    ground_dds.add(np_dds)
+                                    if premul_val=="true":pma_ground.add(np_dds)
                                 if render_pass in ("DEFERRED_DECAL", "DEFERRED_DECAL_EMISSIVE", "FULLRES_DEFERRED_ALPHA") or "opt_" in lo or "decal" in lo:
                                     if not any(ex in lo for ex in ("distort", "flux", "vf_", "vectorfield", "vat_", "mask", "overlay", "surge", "refract", "lens")):
                                         non_tileable_dds.add(np_dds)
@@ -899,7 +1109,20 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
             continue
         sh_el = mroot.find("./shader")
         sh = (sh_el.text or "").strip().replace("\\", "/") if sh_el is not None else ""
-        if sh not in ROUTE_A_SHADERS:
+        if sh.split("/")[-1].removesuffix(".xml.shader") in stability.OLD_GROUND:
+            rep.error("GROUND_MESH",stability.GROUND_HINT,mp)
+        if sh in profiles.SHADERS:
+            try:profiles.check(mroot,profiles.SHADERS[sh])
+            except (ValueError,TypeError) as exc:rep.error("NATIVE_MATERIAL_LAYOUT",str(exc),mp)
+        bridge=bridged.get(profiles.canonical(mp))
+        if bridge:
+            attached.add(profiles.canonical(mp))
+            if profiles.canonical(sh).split('/')[-1]!=bridge['shader']+'.xml.shader':
+                rep.error("BRIDGE_SHADER_MISMATCH","Shader differs from the requested template",mp)
+        particle_path=(bridge['route'] in ('particle','decal')) if bridge else profiles.SHADERS.get(sh)==profiles.FLOW
+        if (mp.lower() in particle_materials)!=particle_path or (mp.lower() in particle_materials and mp.lower() in {p.lower() for p in ws_to_mat.values()}):
+            rep.error("NATIVE_PASS_MISMATCH","Material in wrong mesh/particle render path",mp)
+        if not bridge and sh not in ROUTE_A_SHADERS:
             rep.error("MATERIAL_NON_ROUTE_A", f"Material uses non-Route-A shader: '{sh}'", mp)
         if sh.endswith("/vfx_rigid_unlit_emissive_fresnel.xml.shader"):
             pp = {x.findtext("name"): x.findtext("value","") for x in mroot.findall("./params/param")}
@@ -929,11 +1152,15 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
             src_el = tex_el.find("./source")
             if src_el is not None and src_el.text:
                 tpath = norm_pack_path(src_el.text.strip())
+                if bridge and bridge['route']=='terrain' and tpath in ('full_height_map','terrain_far_albedo','terrain_far_normal'):
+                    continue
                 if not exists_anywhere(tpath):
                     rep.error("MATERIAL_MISSING_TEX", f"Material references missing DDS: {tpath}", mp)
                 elif pk.has(tpath):
                     custom_dds_to_check_pot.add(tpath)
 
+    for unbound in set(bridged)-attached:
+        rep.error("BRIDGE_UNBOUND","Material not linked by emitted assets",unbound)
     # 4b. L1-2: Pivot Sort Inversion check across each wrapper's enabled rigid layers
     for wk, ref_list in wrapper_ref_meta.items():
         w_layers = []
@@ -944,7 +1171,7 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
                     continue
                 mp = ws_to_mat.get(lm["wsmodel"], "")
                 mi = mat_sort_info.get(mp)
-                if mi and mi["shader"] == "shaders/wh_vfx_mesh_vertex_anim.xml.shader":
+                if mi and mi["shader"] in ("shaders/wh_vfx_mesh_vertex_anim.xml.shader","shaders/wh_vfx_mesh.xml.shader"):
                     w_layers.append({"name": lm["name"], "pos0": lm["pos0"], "sort": mi["sort"], "ta": mi["ta"]})
         opaques = [l for l in w_layers if l["ta"] >= 1.5]
         for op in opaques:
@@ -976,6 +1203,81 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
             if not is_vol and (((w_d & (w_d - 1)) != 0) or ((h_d & (h_d - 1)) != 0)):
                 rep.warn("DDS_NON_POT", f"Custom 2D DDS is {w_d}x{h_d} (non-power-of-two)", dds_p)
 
+    # 4d. L1-5: 3D VectorField DDS header & cube dimension audit (Warhammer3.exe VF_DDS_load 0x1ac43b4)
+    for vfp in sorted(checked_vf_dds):
+        raw_d = pk.read(vfp)
+        if len(raw_d) < 128 or raw_d[:4] != b"DDS ":
+            rep.error("VF_DDS_INVALID", f"Corrupt or non-DDS 3D vectorfield ({len(raw_d)} B)", vfp)
+            continue
+        _, flags_d, h_d, w_d, _, d_d, _ = struct.unpack_from("<7I", raw_d, 4)
+        _, _, fourcc_d, _ = struct.unpack_from("<4I", raw_d, 76)
+        _, caps2_d = struct.unpack_from("<2I", raw_d, 108)
+        need_bytes = 128 + d_d * h_d * w_d * 8
+        if fourcc_d != 113 or not (caps2_d & 0x200000):
+            rep.error("VF_DDS_INVALID", f"3D vectorfield must be FourCC=113 VOLUME DDS (got fourcc={fourcc_d}, caps2={caps2_d:#x})", vfp)
+        elif d_d < 8 or h_d < 8 or w_d < 8:
+            rep.error("VF_DDS_INVALID", f"3D vectorfield dims ({d_d},{h_d},{w_d}) < 8 — hard-rejected by Warhammer3.exe VF_DDS_load!", vfp)
+        elif not (d_d == h_d == w_d and d_d in (8, 16, 32)):
+            rep.error("VF_DDS_INVALID", f"3D vectorfield dims ({d_d},{h_d},{w_d}) not a WH3 cube in {{8,16,32}}", vfp)
+        elif len(raw_d) < need_bytes:
+            rep.error("VF_DDS_INVALID", f"3D vectorfield truncated: {len(raw_d)} < {need_bytes} bytes", vfp)
+        else:
+            vf_dds_ok += 1
+
+    # 4e. L1-6: Particle Diffuse 3-Bucket Texture2DArray Audit (Warhammer3.exe 0x1a6b448 / 0x1a6b5d1)
+    # WH3 packs all active ps_texture.diffuse DDS sorted ascending into at most 3 Texture2DArray buckets
+    # (cmp ebx, 3; jae fail) with a single uniform DXGI format (BC7_UNORM_SRGB = 99).
+    # Vanilla vfx_desc.pack uses ONLY {512x512, 1024x1024, 2048x2048} (0/318 at 256x256).
+    # Adding even ONE 256x256 diffuse DDS steals Bucket 0 and drops ALL 2048x2048 vanilla VFX into white squares!
+    for dp in sorted(checked_diffuse_dds):
+        raw_d = pk.read(dp)
+        if len(raw_d) < 148 or raw_d[:4] != b"DDS ":
+            rep.error("PARTICLE_DIFFUSE_NON_SRGB", f"Particle diffuse DDS is corrupt or missing DX10 header ({len(raw_d)} B)", dp)
+            continue
+        h_d, w_d = struct.unpack_from("<II", raw_d, 12)
+        fourcc_b = raw_d[84:88]
+        dxgi_fmt, _, _, _, misc2 = struct.unpack_from("<5I", raw_d, 128)
+        if fourcc_b != b"DX10" or dxgi_fmt != 99:
+            rep.error(
+                "PARTICLE_DIFFUSE_NON_SRGB",
+                f"Particle diffuse DDS must be DX10 BC7_UNORM_SRGB (dxgi=99), got fourcc={fourcc_b!r}, dxgi={dxgi_fmt} — Warhammer3.exe 0x1a6b5cc rejects mixed formats!",
+                dp,
+            )
+            continue
+        if w_d != h_d or w_d not in (512, 1024, 2048):
+            rep.error(
+                "PARTICLE_DIFFUSE_BUCKET_OVERFLOW",
+                f"Particle diffuse DDS is {w_d}x{h_d} — MUST be square in {{512,1024,2048}}! Warhammer3.exe 0x1a6b5d1 (cmp ebx, 3) overflows when a 4th size (like 256x256) steals Bucket 0 and breaks vanilla 2048x2048 VFX into solid white squares!",
+                dp,
+            )
+            continue
+        if misc2 != 0:
+            rep.warn(
+                "PARTICLE_DIFFUSE_MISC2",
+                f"Particle diffuse DDS has dx10.miscFlags2={misc2} (all 318/318 vanilla vfx.pack BC7_SRGB DDS use miscFlags2=0)",
+                dp,
+            )
+        diffuse_buckets_ok += 1
+
+    # 4f. L1-7: Premultiplied-Alpha vs Straight-Alpha Texture Parity (fx_particle_vfx_main PS L286)
+    # When ps_texture pre_multiplied_alpha=true, WH3 NEVER discards alpha==0 and turns saturate(rgb - alpha)
+    # into pure additive excess — any straight-alpha white-RGB sprite renders as SOLID COLORED SQUARES!
+    for dp, enames in sorted(checked_pma_true_diffuse.items()):
+        try:
+            arr_pma = np.asarray(Image.open(io.BytesIO(pk.read(dp))).convert("RGBA"), dtype=np.float32) / 255.0
+            low_a = arr_pma[:, :, 3] < 0.02
+            if np.any(low_a):
+                rgb_a0 = float(np.mean(arr_pma[low_a, :3]))
+                if rgb_a0 > 0.05:
+                    sample_em = ", ".join(sorted(set(enames))[:4])
+                    rep.error(
+                        "PMA_STRAIGHT_ALPHA_SQUARE_BUG",
+                        f"ps_texture pre_multiplied_alpha=true used by [{sample_em}] on straight-alpha DDS (mean RGB={rgb_a0:.3f} where alpha<0.02) — WH3 fx_particle_vfx_main PS L286 renders every particle as a SOLID COLORED SQUARE! Set pre_multiplied_alpha=false (or premultiply RGB by alpha).",
+                        dp,
+                    )
+        except Exception:
+            pass
+
     if zombie_flagged_count > 8:
         rep.warn("ZOMBIE_RESPAWN_SUMMARY", f"Total {zombie_flagged_count} emitters flagged for ZOMBIE_RESPAWN_RISK (showing first 8)")
     if eccentric_flagged_count > 8:
@@ -990,7 +1292,10 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
                 with open(tmp_dds, "wb") as f:
                     f.write(pk.read(dds_rel))
                 try:
-                    aud = audit_dds_border(tmp_dds, expected_neutral_u8=(0, 0, 0, 0), max_tol=1, check_channels=(3,))
+                    aud = audit_dds_border(tmp_dds, expected_neutral_u8=(0, 0, 0, 0), max_tol=1, check_channels=(0,1,2,3) if dds_rel in pma_ground else (3,))
+                    if dds_rel in ground_dds:
+                        if any(max(row["max_err"].values())>1 for row in aud.get("mips",[])):
+                            rep.error("GROUND_MIP_LEAK","DDS mip perimeter leaks; rebuild with sealed borders",dds_rel)
                     mip_leaks[dds_rel]=[m for m in aud.get("mips",[])[1:] if max(m["max_err"].values())>1]
                     h, w = aud["shape"][0], aud["shape"][1]
                     if h < 256 or w < 256:
@@ -1001,6 +1306,7 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
                     rep.error("DDS_BORDER_LEAK", str(exc), dds_rel)
 
     rep.metrics = {
+        **rep.metrics,
         "dds_mip_edge_observations":{p:m for p,m in mip_leaks.items() if m},
         "wrappers_checked": len(wrapper_keys),
         "libraries_checked": len(checked_libs),
@@ -1008,6 +1314,8 @@ def validate_pack(pack_path: str, wrapper_keys: list[str], check_dds_borders: bo
         "custom_rmv2_pivot_zero_ok": rmv2_pivots_ok,
         "custom_materials_checked": len(checked_materials),
         "optical_decal_dds_border_ok": dds_borders_ok,
+        "vectorfield_dds_ok": vf_dds_ok,
+        "particle_diffuse_buckets_ok": diffuse_buckets_ok,
     }
     return rep
 
@@ -1017,15 +1325,20 @@ def main():
     ap.add_argument("--ir", help="IR directory containing manifest.json to preflight-validate")
     ap.add_argument("--pack", help="Compiled PFH5 .pack path to readback-validate")
     ap.add_argument("--wrappers", help="Comma-separated wrapper VFX keys (without vfx/ or .xml) for --pack mode")
+    ap.add_argument("--entities-only", action="store_true", help="Read back battle entity links only; no VFX signoff")
     ap.add_argument("--skip-dds-border", action="store_true", help="Skip texconv decode border check in --pack mode")
     ap.add_argument("--json-out", help="Optional path to write machine-readable JSON report")
     args = ap.parse_args()
 
     if bool(args.ir) == bool(args.pack):
         ap.error("Specify exactly one of --ir or --pack")
+    if args.entities_only and (args.ir or args.wrappers is not None):
+        ap.error("--entities-only requires --pack without --wrappers")
 
     if args.ir:
         rep = validate_ir(args.ir)
+    elif args.entities_only:
+        rep = validate_pack(args.pack, [], entities_only=True)
     else:
         if not args.wrappers:
             ap.error("--pack requires --wrappers <key1,key2,...>")
@@ -1034,6 +1347,8 @@ def main():
 
     rep.print_summary()
     if args.json_out:
+        from pfh5 import guard_output
+        guard_output(args.json_out)
         os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(rep.to_dict(), f, indent=2, ensure_ascii=False)

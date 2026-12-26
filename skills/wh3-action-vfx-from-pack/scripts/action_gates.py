@@ -2,6 +2,7 @@
 import xml.etree.ElementTree as ET
 import numpy as np
 import wh3_true_preview as l2
+from vfx_stability import max_window
 
 def values(curve):
     return [v for pts in curve.values() for _,v in pts]
@@ -32,7 +33,7 @@ def check_emitter(em):
             if 'LifeTime' not in p or 'ParticleLifeTime' not in p:raise ValueError(f'{tag}: missing one-particle lifetime evidence')
             emlife=float(p['LifeTime'].attrib['max']);lc=curve('ParticleLifeTime')
             if not lc.get('x_min'):raise ValueError(f'{tag}: missing minimum particle lifespan')
-            plife=min(v for _,v in lc['x_min']);limit=plife-.15 if varying(rot) else min(.05,.4*plife)
+            plife=min(v for _,v in lc['x_min']);limit=max_window(plife, rotating=varying(rot))
             if not (np.isfinite(emlife) and 0<=emlife<plife and emlife<=limit+1e-7):raise ValueError(f'{tag}: EmLife {emlife:g} must be < PLife {plife:g} and <= {limit:g} s')
             if rigid and varying(pos):raise ValueError(f'{tag}: EmitterPosition is sampled only at birth; use tracking or AnimFile for an existing rigid')
         space=p['ParticleSimulationSpace'].get('value') if 'ParticleSimulationSpace' in p else ''

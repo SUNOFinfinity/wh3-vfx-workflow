@@ -27,6 +27,7 @@ from PIL import Image, ImageDraw, ImageFont
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import native_rigid_channels as native_rigid
 import native_root_track
+import native_vfx_render as nv
 from dds_compiler import TEXCONV_PATH
 from pfh5 import PFH5Pack, norm_pack_path
 from vfx_xml_compiler import parse_wh3_vfx_xml
@@ -150,6 +151,7 @@ def parse_rmv2_v7(raw: bytes) -> dict:
     nrm = np.stack([n_bgra[:, 2], n_bgra[:, 1], n_bgra[:, 0]], axis=-1)
     nlen = np.maximum(np.linalg.norm(nrm, axis=-1, keepdims=True), 1e-6)
     nrm = (nrm / nlen).astype(np.float32)
+    basis=vbytes[:,20:28].reshape(vcnt,2,4)[:,:,[2,1,0]].astype(np.float32)/127.5-1.
     # BGRA8 COLOR0: (b, g, r, a)
     c_bgra = vbytes[:, 28:32].astype(np.float32) / 255.0
     col = np.stack([c_bgra[:, 2], c_bgra[:, 1], c_bgra[:, 0], c_bgra[:, 3]], axis=-1).astype(np.float32)
@@ -157,7 +159,7 @@ def parse_rmv2_v7(raw: bytes) -> dict:
     return {
         "pos": pos,
         "uv": uv,
-        "nrm": nrm,
+        "nrm": nrm, "tbn":basis.reshape(vcnt,6),
         "col": col,
         "idx": idx,
         "pivot": tuple(float(x) for x in pivot),
@@ -216,21 +218,33 @@ class PackAssetResolver:
         self._vf_cache: dict[str, np.ndarray | None] = {}
 
     def decode_vectorfield_3d(self, rel_path: str) -> np.ndarray | None:
-        """Decode WH3 D3DFMT_A16B16G16R16F (FourCC=113) 3D Volume VectorField DDS into float32 [D,H,W,3]."""
+        """Decode WH3 D3DFMT_A16B16G16R16F (FourCC=113) 3D Volume VectorField DDS into float32 [D,H,W,3].
+        Enforces Warhammer3.exe VF_DDS_load (0x1ac43b4) hard check: min dim >= 8, cube in {8, 16, 32}.
+        """
         key = norm_pack_path(rel_path).lower()
         if key in self._vf_cache:
             return self._vf_cache[key]
         raw = self.read(rel_path)
         if raw is None or len(raw) < 128 or raw[:4] != b"DDS ":
+            self.omissions.add(f"Missing or corrupt 3D VectorField DDS: {rel_path}")
             self._vf_cache[key] = None
             return None
         _, flags, h, w, _, d, _ = struct.unpack_from("<7I", raw, 4)
         _, _, fourcc, _ = struct.unpack_from("<4I", raw, 76)
-        if fourcc != 113 or d < 1 or h < 1 or w < 1:
+        caps1, caps2 = struct.unpack_from("<2I", raw, 108)
+        if fourcc != 113 or not (caps2 & 0x200000) or d < 8 or h < 8 or w < 8:
+            self.omissions.add(
+                f"WH3 rejects 3D VectorField DDS {rel_path}: ({d},{h},{w}) fourcc={fourcc} caps2={caps2:#x} (requires FourCC=113, VOLUME, dims>=8)"
+            )
             self._vf_cache[key] = None
             return None
+        if not (d == h == w and d in (8, 16, 32)):
+            self.omissions.add(
+                f"Non-vanilla 3D VectorField DDS dims ({d},{h},{w}) in {rel_path}; WH3 expects power-of-two cube in {{8,16,32}}"
+            )
         need = d * h * w * 4 * 2
         if len(raw) < 128 + need:
+            self.omissions.add(f"Truncated 3D VectorField DDS: {rel_path}")
             self._vf_cache[key] = None
             return None
         arr = np.frombuffer(raw, dtype=np.float16, count=d * h * w * 4, offset=128).reshape(d, h, w, 4)[:, :, :, :3].astype(np.float32)
@@ -325,12 +339,16 @@ class ParsedEmitter:
         self.diffuse_dds: str = ""
         self.normal_dds: str = ""
         self.pre_multiplied_alpha: bool = False
+        self.overlay_colour: bool = False
         self.has_ps_lighting: bool = False
         self.emissive_gain: float = 1.0
         self.additive_blend_mul: float = 0.0
         self.restriction: int = 0  # 0=billboard, 2=horizontal quad
         self.velocity_stretch_mul: float = 0.0
         self.velocity_stretch_cap: float = 1.0
+        self.follows_terrain = False
+        self.decal_spawn_issue = None
+        self.spawns_on_terrain = em_el.find("./property[@name='ParticlesSpawnOnTerrain'][@value='true']") is not None
         self.init_alpha_curves = {}
         self.has_soft_edge = False
         self.soft_scale_strength = 1.0
@@ -340,9 +358,15 @@ class ParsedEmitter:
         self.fb_rows: int = 1
         self.fb_fps: float = 24.0
         self.drag: float = 0.0
+        self.enable_collisions: bool = False
         self.vf_dds: str = ""
+        self.vf_legacy_invalid_prop: str = ""
         self.vf_size: float = 40.0
         self.vf_strength: float = 0.0
+        self.vf_tightness: float = 0.0
+        self.vf_pos = np.zeros(3, dtype=np.float32)
+        self.vf_tiled: bool = False
+        self.wrapper_pose_fn = None
 
         self._parse(em_el, bc_el, rs_el)
 
@@ -361,6 +385,8 @@ class ParsedEmitter:
             n = p.get("name")
             v = p.get("value", "")
             t = (p.text or "").strip()
+            if n == "ParticlesFollowTerrain":
+                self.follows_terrain = v.lower()=="true"
             if n == "MaximumParticles" and v:
                 self.max_particles = max(1, int(float(v)))
             elif n == "EmissionRateCurve" and t:
@@ -394,14 +420,31 @@ class ParsedEmitter:
             elif n == "ParticleDeceleration" and t:
                 c = parse_ca_curve(t)
                 self.drag = max(0.0, eval_axis_pair(c, "x", 0.0, 0.0, 0.5))
-            elif n == "VectorFieldTexture" and v:
+            elif n == "EnableCollisions" and v:
+                self.enable_collisions = (v.lower() == "true")
+            elif n == "VectorFieldStrId" and v:
                 self.vf_dds = norm_pack_path(v)
+            elif n == "VectorFieldTexture" and v:
+                # Warhammer3.exe ignores VectorFieldTexture (keeps vectorfield_id == -1)!
+                self.vf_legacy_invalid_prop = v
             elif n == "VectorFieldSize" and t:
                 c = parse_ca_curve(t)
-                self.vf_size = max(1.0, eval_axis_pair(c, "x", 0.0, 40.0, 0.5))
+                self.vf_size = max(1e-3, eval_axis_pair(c, "x", 0.0, 40.0, 0.5))
             elif n == "VectorFieldStrength" and t:
                 c = parse_ca_curve(t)
                 self.vf_strength = eval_axis_pair(c, "x", 0.0, 0.0, 0.5)
+            elif n == "VectorFieldTightness" and t:
+                c = parse_ca_curve(t)
+                self.vf_tightness = max(0.0, min(1.0, eval_axis_pair(c, "x", 0.0, 0.0, 0.5)))
+            elif n == "VectorFieldPosition" and t:
+                c = parse_ca_curve(t)
+                self.vf_pos = np.array([
+                    eval_axis_pair(c, "x", 0.0, 0.0, 0.5),
+                    eval_axis_pair(c, "y", 0.0, 0.0, 0.5),
+                    eval_axis_pair(c, "z", 0.0, 0.0, 0.5),
+                ], dtype=np.float32)
+            elif n == "TiledVectorField" and v:
+                self.vf_tiled = (v.lower() == "true")
             elif n == "ParticleOrientationMin":
                 self.orient_min = (float(p.get("x", "0")), float(p.get("y", "0")), float(p.get("z", "0")))
             elif n == "ParticleOrientationMax":
@@ -427,6 +470,9 @@ class ParsedEmitter:
                 if p.get("quality") in (None, "0"):
                     self.render_pass = (p.get("value") or "").strip()
 
+        self.unmodeled_fragments = set()
+        self.custom_material = ""
+        self.flow = None
         if bc is not None:
             q0 = bc.find("./quality[@value='0']")
             if q0 is None and len(bc) > 0:
@@ -442,6 +488,11 @@ class ParsedEmitter:
                         pa = mod.find("./property[@name='curve_alpha']")
                         if pa is not None and pa.text:
                             self.alpha_curves = parse_ca_curve(pa.text.strip())
+                    elif frag == "ps_custom_shader":
+                        prop=mod.find("./property[@name='material']")
+                        target=prop.get("path","") if prop is not None else ""
+                        if not target or self.custom_material:self.unmodeled_fragments.add(frag)
+                        self.custom_material=norm_pack_path(target)
                     elif frag == "ps_texture":
                         dt = mod.find("./texture_property[@name='diffuse']")
                         if dt is not None:
@@ -452,6 +503,9 @@ class ParsedEmitter:
                         pma = mod.find("./property[@name='pre_multiplied_alpha']")
                         if pma is not None:
                             self.pre_multiplied_alpha = (pma.get("value", "").lower() == "true")
+                        ov = mod.find("./property[@name='overlay_colour']")
+                        if ov is not None:
+                            self.overlay_colour = (ov.get("value", "").lower() == "true")
                     elif frag == "ps_lighting":
                         self.has_ps_lighting = True
                         pe = mod.find("./property[@name='emissive']")
@@ -496,13 +550,32 @@ class ParsedEmitter:
                         pc = mod.find("./property[@name='velocity_stretch_cap']")
                         if pc is not None:
                             self.velocity_stretch_cap = float(pc.get("value", "1.0"))
+                    elif frag == "ps_normal" and self.render_pass == "DISTORTION":
+                        pass  # The distortion pass reads the normal from ps_texture.
+                    elif frag == "vs_flip_uv":
+                        values = {p.get("name"):p.get("value") for p in mod.findall("property")}
+                        if (values.get("uv_orientation","untouched") not in ("untouched","0")
+                                or any(float(values.get(key,"0"))!=0 for key in ("flip_u","flip_v"))):
+                            self.unmodeled_fragments.add(frag)
+                    elif frag:
+                        self.unmodeled_fragments.add(frag)
+
+        if self.max_particles == 1 and not self.custom_material:
+            import vfx_stability
+            if self.render_pass in vfx_stability.DECALS:
+                self.decal_spawn_issue = vfx_stability.fixed_decal_spawn_issue(em)
 
     def simulate_particles(self, t_now: float, resolver: PackAssetResolver | None = None) -> list[dict]:
-        """Deterministic seeded particle instances active at t_now (with wrapper timing, infinite_life respawn, drag & 3D VectorField)."""
+        """Deterministic seeded particle instances active at t_now (exact WH3 simulation_cs physics:
+        VectorFieldStrId, 30.0x VectorFieldStrength, VectorFieldTightness, exp(-decel*dt), and sim space)."""
         t_local = (t_now - self.wrapper_delay) * self.wrapper_sim_speed
-        if t_local < self.start_time:
+        if self.decal_spawn_issue or t_local < self.start_time:
             return []
-        vf_arr = resolver.decode_vectorfield_3d(self.vf_dds) if (resolver is not None and self.vf_dds and abs(self.vf_strength) > 1e-3) else None
+        if resolver is not None and self.vf_legacy_invalid_prop and not self.vf_dds:
+            resolver.omissions.add(
+                f"{self.id}: uses invalid 'VectorFieldTexture' ({self.vf_legacy_invalid_prop}); Warhammer3.exe ignores it (use 'VectorFieldStrId')"
+            )
+        vf_arr = resolver.decode_vectorfield_3d(self.vf_dds) if (resolver is not None and self.vf_dds and abs(self.vf_strength) > 1e-6) else None
         seed = zlib.crc32(self.id.encode("utf-8"))
         rng = np.random.default_rng(seed)
 
@@ -595,32 +668,156 @@ class ParsedEmitter:
             else:
                 vel0 = np.zeros(3, dtype=np.float32)
 
-            if vf_arr is not None or self.drag > 1e-3:
-                # Sub-step integration (8 steps) for accurate drag & 3D VectorField swirl advection!
-                pos = p0.copy()
-                vel = vel0.copy()
-                n_sub = 8
+            pose_fn = self.wrapper_pose_fn if self.etype != "continuous_rigid" else None
+            use_world_sim = (pose_fn is not None and self.simulation_space != "LOCAL_SPACE_POSITION_ROTATION")
+            need_substep = (age > 1e-6) and (
+                vf_arr is not None
+                or self.drag > 1e-3
+                or self.vf_tightness > 1e-5
+                or pose_fn is not None
+            )
+
+            def _sample_vf(rx: float, ry: float, rz: float):
+                # Exact fx_particle_vfx_simulation_cs line 445-452: uvw = rel / vf_size + 0.5, frac if tiled else saturate
+                inv_sz = 1.0 / max(self.vf_size, 1e-3)
+                ux = rx * inv_sz + 0.5
+                uy = ry * inv_sz + 0.5
+                uz = rz * inv_sz + 0.5
+                if self.vf_tiled:
+                    ux %= 1.0; uy %= 1.0; uz %= 1.0
+                else:
+                    ux = 0.0 if ux < 0.0 else (1.0 if ux > 1.0 else ux)
+                    uy = 0.0 if uy < 0.0 else (1.0 if uy > 1.0 else uy)
+                    uz = 0.0 if uz < 0.0 else (1.0 if uz > 1.0 else uz)
+                D, H, W, _ = vf_arr.shape
+                fx_v = ux * (W - 1); fy_v = uy * (H - 1); fz_v = uz * (D - 1)
+                x0 = int(fx_v); y0 = int(fy_v); z0 = int(fz_v)
+                x1 = x0 + 1 if x0 + 1 < W else W - 1
+                y1 = y0 + 1 if y0 + 1 < H else H - 1
+                z1 = z0 + 1 if z0 + 1 < D else D - 1
+                tx = fx_v - x0; ty = fy_v - y0; tz = fz_v - z0
+                itx = 1.0 - tx; ity = 1.0 - ty; itz = 1.0 - tz
+                v = (
+                    (vf_arr[z0, y0, x0] * itx + vf_arr[z0, y0, x1] * tx) * ity * itz
+                    + (vf_arr[z0, y1, x0] * itx + vf_arr[z0, y1, x1] * tx) * ty * itz
+                    + (vf_arr[z1, y0, x0] * itx + vf_arr[z1, y0, x1] * tx) * ity * tz
+                    + (vf_arr[z1, y1, x0] * itx + vf_arr[z1, y1, x1] * tx) * ty * tz
+                )
+                return float(v[0]), float(v[1]), float(v[2])
+
+            is_world_out = False
+            if need_substep:
+                # Exact WH3 60Hz integration matching fx_particle_vfx_simulation_cs (lines 308-562)
+                n_sub = max(1, min(240, int(math.ceil(age * 60.0))))
                 dt_sub = age / float(n_sub)
-                D, H, W, _ = vf_arr.shape if vf_arr is not None else (1, 1, 1, 3)
-                half_vf = max(self.vf_size * 0.5, 1.0)
-                for _ in range(n_sub):
-                    acc = force_m.copy()
-                    if vf_arr is not None:
-                        rel = (pos - base_pos) / half_vf * 0.5 + 0.5
-                        if 0.0 <= rel[0] <= 1.0 and 0.0 <= rel[1] <= 1.0 and 0.0 <= rel[2] <= 1.0:
-                            ix = min(W - 1, max(0, int(rel[0] * (W - 1))))
-                            iy = min(H - 1, max(0, int(rel[1] * (H - 1))))
-                            iz = min(D - 1, max(0, int(rel[2] * (D - 1))))
-                            acc += vf_arr[iz, iy, ix] * (self.vf_strength * 0.35)
-                    vel = vel + acc * dt_sub
-                    if self.drag > 1e-3:
-                        vel *= max(0.0, 1.0 - self.drag * dt_sub)
-                    pos = pos + vel * dt_sub
+                drag_mul = math.exp(-self.drag * dt_sub) if self.drag > 1e-4 else 1.0
+                tight = self.vf_tightness
+                vf_scale = self.vf_strength * 30.0  # Warhammer3.exe 0x1aa1342 exact 30.0x multiplier!
+                bpx, bpy, bpz = float(base_pos[0]), float(base_pos[1]), float(base_pos[2])
+                vfx0, vfy0, vfz0 = float(self.vf_pos[0]), float(self.vf_pos[1]), float(self.vf_pos[2])
+                fmx, fmy, fmz = float(force_m[0]), float(force_m[1]), float(force_m[2])
+
+                if use_world_sim:
+                    is_world_out = True
+                    t_sp_vfx = self.wrapper_delay + st / max(self.wrapper_sim_speed, 1e-6)
+                    dt_vfx = dt_sub / max(self.wrapper_sim_speed, 1e-6)
+                    M_sp = pose_fn(t_sp_vfx)
+                    pw = (M_sp @ np.array([p0[0], p0[1], p0[2], 1.0], dtype=np.float32))[:3]
+                    vw = M_sp[:3, :3] @ vel0
+                    px, py, pz = float(pw[0]), float(pw[1]), float(pw[2])
+                    vx, vy, vz = float(vw[0]), float(vw[1]), float(vw[2])
+                    prev_origin = M_sp[:3, 3]
+                    pos_only = (self.simulation_space == "LOCAL_SPACE_POSITION_ONLY")
+                    for step_i in range(n_sub):
+                        M_k = pose_fn(t_sp_vfx + (step_i + 0.5) * dt_vfx)
+                        sc_k = float(np.linalg.norm(M_k[:3, 0]))
+                        inv_sc = 1.0 / max(sc_k, 1e-9)
+                        R_k = M_k[:3, :3] * inv_sc
+                        ok = M_k[:3, 3]
+                        vax = vay = vaz = 0.0
+                        if vf_arr is not None:
+                            dx = px - float(ok[0]); dy = py - float(ok[1]); dz = pz - float(ok[2])
+                            lx = (float(R_k[0, 0]) * dx + float(R_k[1, 0]) * dy + float(R_k[2, 0]) * dz) * inv_sc - bpx - vfx0
+                            ly = (float(R_k[0, 1]) * dx + float(R_k[1, 1]) * dy + float(R_k[2, 1]) * dz) * inv_sc - bpy - vfy0
+                            lz = (float(R_k[0, 2]) * dx + float(R_k[1, 2]) * dy + float(R_k[2, 2]) * dz) * inv_sc - bpz - vfz0
+                            svx, svy, svz = _sample_vf(lx, ly, lz)
+                            gain = vf_scale * sc_k
+                            vax = (float(R_k[0, 0]) * svx + float(R_k[0, 1]) * svy + float(R_k[0, 2]) * svz) * gain
+                            vay = (float(R_k[1, 0]) * svx + float(R_k[1, 1]) * svy + float(R_k[1, 2]) * svz) * gain
+                            vaz = (float(R_k[2, 0]) * svx + float(R_k[2, 1]) * svy + float(R_k[2, 2]) * svz) * gain
+                        vx = (vx + (fmx * sc_k + vax) * dt_sub) * drag_mul
+                        vy = (vy + (fmy * sc_k + vay) * dt_sub) * drag_mul
+                        vz = (vz + (fmz * sc_k + vaz) * dt_sub) * drag_mul
+                        if tight > 1e-5:
+                            vmag = math.sqrt(vax * vax + vay * vay + vaz * vaz)
+                            if vmag > 1e-6:
+                                spd = math.sqrt(vx * vx + vy * vy + vz * vz)
+                                s_inv = spd / vmag
+                                vx += (vax * s_inv - vx) * tight
+                                vy += (vay * s_inv - vy) * tight
+                                vz += (vaz * s_inv - vz) * tight
+                            else:
+                                one_m_t = 1.0 - tight
+                                vx *= one_m_t; vy *= one_m_t; vz *= one_m_t
+                        px += vx * dt_sub; py += vy * dt_sub; pz += vz * dt_sub
+                        if pos_only:
+                            M_next = pose_fn(t_sp_vfx + (step_i + 1.0) * dt_vfx)
+                            nxt_origin = M_next[:3, 3]
+                            px += float(nxt_origin[0] - prev_origin[0])
+                            py += float(nxt_origin[1] - prev_origin[1])
+                            pz += float(nxt_origin[2] - prev_origin[2])
+                            prev_origin = nxt_origin
+                    pos = np.array([px, py, pz], dtype=np.float32)
+                    vel = np.array([vx, vy, vz], dtype=np.float32)
+                else:
+                    px, py, pz = float(p0[0]), float(p0[1]), float(p0[2])
+                    vx, vy, vz = float(vel0[0]), float(vel0[1]), float(vel0[2])
+                    t_sp_vfx = self.wrapper_delay + st / max(self.wrapper_sim_speed, 1e-6)
+                    dt_vfx = dt_sub / max(self.wrapper_sim_speed, 1e-6)
+                    has_force = (abs(fmx) + abs(fmy) + abs(fmz)) > 1e-6
+                    for step_i in range(n_sub):
+                        flx, fly, flz = fmx, fmy, fmz
+                        if pose_fn is not None and has_force:
+                            # ForceA is world-space even inside LOCAL_SPACE_POSITION_ROTATION!
+                            M_k = pose_fn(t_sp_vfx + (step_i + 0.5) * dt_vfx)
+                            sc_k = float(np.linalg.norm(M_k[:3, 0]))
+                            R_k = M_k[:3, :3] / max(sc_k, 1e-9)
+                            flx = float(R_k[0, 0]) * fmx + float(R_k[1, 0]) * fmy + float(R_k[2, 0]) * fmz
+                            fly = float(R_k[0, 1]) * fmx + float(R_k[1, 1]) * fmy + float(R_k[2, 1]) * fmz
+                            flz = float(R_k[0, 2]) * fmx + float(R_k[1, 2]) * fmy + float(R_k[2, 2]) * fmz
+                        vax = vay = vaz = 0.0
+                        if vf_arr is not None:
+                            svx, svy, svz = _sample_vf(px - bpx - vfx0, py - bpy - vfy0, pz - bpz - vfz0)
+                            vax = svx * vf_scale; vay = svy * vf_scale; vaz = svz * vf_scale
+                        vx = (vx + (flx + vax) * dt_sub) * drag_mul
+                        vy = (vy + (fly + vay) * dt_sub) * drag_mul
+                        vz = (vz + (flz + vaz) * dt_sub) * drag_mul
+                        if tight > 1e-5:
+                            vmag = math.sqrt(vax * vax + vay * vay + vaz * vaz)
+                            if vmag > 1e-6:
+                                spd = math.sqrt(vx * vx + vy * vy + vz * vz)
+                                s_inv = spd / vmag
+                                vx += (vax * s_inv - vx) * tight
+                                vy += (vay * s_inv - vy) * tight
+                                vz += (vaz * s_inv - vz) * tight
+                            else:
+                                one_m_t = 1.0 - tight
+                                vx *= one_m_t; vy *= one_m_t; vz *= one_m_t
+                        px += vx * dt_sub; py += vy * dt_sub; pz += vz * dt_sub
+                    pos = np.array([px, py, pz], dtype=np.float32)
+                    vel = np.array([vx, vy, vz], dtype=np.float32)
             else:
-                pos = p0 + vel0 * age + 0.5 * force_m * (age * age)
-                vel = vel0 + force_m * age
-            # Bounce on ground plane y=0 if falling particles
-            if self.etype != "continuous_rigid" and pos[1] < 0.05 and p0[1] >= 0.0:
+                if use_world_sim:
+                    is_world_out = True
+                    t_sp_vfx = self.wrapper_delay + st / max(self.wrapper_sim_speed, 1e-6)
+                    M_sp = pose_fn(t_sp_vfx)
+                    pos = (M_sp @ np.array([p0[0], p0[1], p0[2], 1.0], dtype=np.float32))[:3]
+                    vel = M_sp[:3, :3] @ vel0
+                else:
+                    pos = p0 + vel0 * age + 0.5 * force_m * (age * age)
+                    vel = vel0 + force_m * age
+            # Bounce on ground plane y=0 only when EnableCollisions=true
+            if self.enable_collisions and self.etype != "continuous_rigid" and pos[1] < 0.05 and p0[1] >= 0.0:
                 pos[1] = max(0.05, abs(pos[1]) * 0.5)
 
             sx = eval_axis_pair(self.scale_curves, "x", u, 1.0, 0.5) * eval_axis_pair(self.init_scale_curves, "x", 0.0, 1.0, 0.5)
@@ -636,13 +833,14 @@ class ParsedEmitter:
             cb = eval_axis_pair(self.colour_curves, "b", u, 1.0, u_col)
             cbr = eval_axis_pair(self.colour_curves, "brightness", u, 1.0, 0.5)
             ca = eval_axis_pair(self.alpha_curves, "alpha", u, 1.0, 0.5)
-            if self.render_pass=="DISTORTION" and self.etype != "continuous_rigid":
+            if self.render_pass in ("DISTORTION","DEFERRED_DECAL","DEFERRED_DECAL_EMISSIVE") and self.etype != "continuous_rigid":
                 ca *= eval_axis_pair(self.init_alpha_curves,"x",min(1.,max(0.,(st-self.start_time)/win)),1.,u_col)
 
             active.append({
                 "pos": pos,
                 "base_pos": base_pos,
                 "vel": vel,
+                "world_space": is_world_out,
                 "scale": np.array([sx, sy, sz], dtype=np.float32),
                 "rot_deg": np.array([rx, ry, rz], dtype=np.float32),
                 **({"parent_rot_deg": carrier_rot} if carrier_rot is not None and np.any(carrier_rot) else {}),
@@ -666,6 +864,8 @@ def load_vfx_scene_from_pack(pack_path: str, wrapper_keys: list[str]) -> tuple[P
         for ref in wroot.findall("./vfx_references/vfx"):
             lkey = (ref.get("vfx_ref") or "").strip()
             if not lkey:
+                if any(e.get("enable","").lower()=="true" for e in ref.findall("emitter")):
+                    res.omissions.add(f"{wk}: enabled emitter without library key")
                 continue
             lp = f"vfx\\{lkey}.xml" if not lkey.lower().endswith(".xml") else norm_pack_path(lkey)
             en_ids = {er.get("name", "") for er in ref.findall("./emitter") if (er.get("enable") or "").lower() == "true"}
@@ -674,7 +874,7 @@ def load_vfx_scene_from_pack(pack_path: str, wrapper_keys: list[str]) -> tuple[P
             sc_min = float(ref.get("scale_min", "1.0") or 1.0)
             sc_max = float(ref.get("scale_max", str(sc_min)) or sc_min)
             ref_specs.append({
-                "lp": lp,
+                "lp": lp, "wrapper_key":wk,
                 "tints":{e.get("name"):np.array([(float(e.get("tint_min_"+c,1))+float(e.get("tint_max_"+c,1)))*.5 for c in "rgba"]) for e in ref.findall("emitter") if e.get("name") in en_ids},
                 "en_ids": en_ids,
                 "pos": np.array([float(ref.get("pos_x", "0") or 0), float(ref.get("pos_y", "0") or 0), float(ref.get("pos_z", "0") or 0)], dtype=np.float32),
@@ -687,7 +887,7 @@ def load_vfx_scene_from_pack(pack_path: str, wrapper_keys: list[str]) -> tuple[P
         direct = list(wroot.findall("./vfx/emitters/emitter"))
         if direct:
             ref_specs.append({
-                "lp": f"vfx\\{wk}.xml",
+                "lp": f"vfx\\{wk}.xml", "wrapper_key":wk,
                 "en_ids": {e.get("id", "") for e in direct},
                 "pos": np.zeros(3, dtype=np.float32),
                 "rot_deg": np.zeros(3, dtype=np.float32),
@@ -711,12 +911,28 @@ def load_vfx_scene_from_pack(pack_path: str, wrapper_keys: list[str]) -> tuple[P
             rss = {r.get("id", ""): r for r in lroot.findall("./vfx/effect_render_stacks/effect_render_stack")}
             parsed_libs[lp] = (list(lroot.findall("./vfx/emitters/emitter")), bcs, rss)
         em_els, bcs, rss = parsed_libs[lp]
+        for missing in rs_spec["en_ids"] - {el.get("id", "") for el in em_els}:
+            res.omissions.add(f"{lp}: missing enabled emitter {missing!r}")
         for em in em_els:
             eid = em.get("id", "")
             if eid not in rs_spec["en_ids"]:
                 continue
             pe = ParsedEmitter(eid, em.get("type", ""), em, bcs.get(eid), rss.get(eid))
+            if pe.custom_material and not pe.render_pass:
+                pe.render_pass="FULLRES_DEFERRED_ALPHA"
+            if pe.custom_material and pe.wsmodel:
+                res.omissions.add(eid+": mixed rigid and ps_custom_shader")
+            for frag in pe.unmodeled_fragments:
+                res.omissions.add(f"{eid}: unsupported Q0 modifier {frag}")
+            if not pe.wsmodel:
+                if pe.render_pass in ("HALFRES_DEFERRED_ALPHA","HALF_RES_DEFERRED_ALPHA"):
+                    res.omissions.add(f"{eid}: half-resolution compositing not modeled (full-res proxy)")
+                if pe.render_pass in ("FULLRES_DEFERRED_ALPHA","HALFRES_DEFERRED_ALPHA","HALF_RES_DEFERRED_ALPHA","DEFERRED_DECAL","DEFERRED_DECAL_EMISSIVE") and not pe.diffuse_dds and not pe.custom_material:
+                    res.omissions.add(f"{eid}: missing diffuse texture for {pe.render_pass}")
+                if pe.render_pass == "DISTORTION" and not (pe.normal_dds or pe.diffuse_dds):
+                    res.omissions.add(f"{eid}: missing distortion texture")
             pe.tint=rs_spec.get("tints",{}).get(eid,pe.tint)
+            pe.wrapper_key=rs_spec["wrapper_key"]
             pe.wrapper_pos = rs_spec["pos"].copy()
             pe.wrapper_rot_deg = rs_spec["rot_deg"].copy()
             pe.wrapper_scale = float(rs_spec["scale"])
@@ -724,6 +940,9 @@ def load_vfx_scene_from_pack(pack_path: str, wrapper_keys: list[str]) -> tuple[P
             pe.wrapper_infinite_life = bool(rs_spec["infinite_life"])
             pe.wrapper_sim_speed = float(rs_spec["sim_speed"])
             emitters.append(pe)
+    import l2_timing
+    res.stability=l2_timing.continuity(emitters)
+    res.omissions.update(res.stability["issues"])
     return res, emitters
 
 
@@ -811,11 +1030,13 @@ void main() {
 TERRAIN_FS = """#version 300 es
 precision highp float;
 in vec3 v_world;
+uniform highp float u_grid_test;
 uniform vec3 u_ground_a;
 uniform vec3 u_ground_b;
-uniform vec3 u_light_pos;
-uniform vec3 u_light_col;
-uniform float u_light_rad;
+uniform int u_light_count;
+uniform vec3 u_light_pos[32];
+uniform vec3 u_light_col[32];
+uniform float u_light_rad[32];
 layout(location=0) out vec4 o_hdr;
 layout(location=1) out vec4 o_mask;
 
@@ -841,12 +1062,17 @@ void main() {
     vec2 g = abs(fract(xz * 0.1 - 0.5) - 0.5) / 0.1;
     float grid = 1.0 - smoothstep(0.0, 0.14, min(g.x, g.y));
     albedo *= (1.0 + 0.06 * grid);
+    if (u_grid_test > .5) {
+        vec2 pixel=floor(gl_FragCoord.xy/9.);
+        albedo=vec3(.026+.46*mod(pixel.x+pixel.y,2.));
+    }
     // WH3 DEFERRED_DYNAMIC_LIGHT contribution
-    if (u_light_rad > 0.1) {
-        float d = length(v_world - u_light_pos);
-        float att = clamp(1.0 - d / u_light_rad, 0.0, 1.0);
-        att = att * att;
-        albedo += albedo * u_light_col * att * 0.85;
+    vec3 base = albedo;
+    for (int j=0; j<32; ++j) {
+        if (j>=u_light_count) break;
+        float d=length(v_world-u_light_pos[j]);
+        float att=clamp(1.0-d/u_light_rad[j],0.0,1.0);
+        albedo+=base*u_light_col[j]*att*att*.85;
     }
     // Gentle distance aerial fog toward horizon
     float dist = length(xz);
@@ -946,6 +1172,8 @@ uniform vec3 u_scroll_bright;
 uniform vec4 u_cha,u_chb,u_chc;
 uniform mat4 u_invvp;
 uniform float u_vertex_colour, u_mesh_alpha;
+uniform float u_nativeMesh,u_distortionSwitch,u_contrast;
+uniform sampler2D u_overlayNoise;
 uniform float u_nfio;
 uniform float u_npow;
 uniform float u_df_switch;
@@ -987,6 +1215,10 @@ void main() {
     float tB = dot(sample_srgb(u_tex_b, uvB),u_chb) * u_scroll_bright.y;
     float tC = dot(sample_srgb(u_tex_c, uvC),u_chc) * u_scroll_bright.z;
     float gM = sample_srgb(u_tex_mask, uvM).r;
+    if(u_nativeMesh>.5){
+        vec2 warp=texture(u_overlayNoise,v_uv*(-.35)+vec2(0.,.1*u_time)).rb;
+        uvO=(v_uv+.1*u_distortionSwitch*warp+u_time*u_ov_pan)*u_ov_tile;
+    }
     vec4 cOv = sample_srgb(u_tex_overlay, uvO);
 
     // 2. Exact disassembled Fresnel (lines 74-82 of wh_vfx_mesh_vertex_anim):
@@ -1007,8 +1239,13 @@ void main() {
     // 4. Exact disassembled alpha equation: |COLOR0.a|^2 * total_alpha * vfx_alpha
     vec4 vc=mix(vec4(1.),v_col,u_vertex_colour);
     float v_alpha_sq = vc.a * vc.a;
+    if(u_nativeMesh>.5){
+        v_alpha_sq=u_contrast==0.?1.:pow(abs(vc.a),u_contrast);
+        float dotNV=clamp(abs(dot(N,V)),0.,1.);
+        fresnel=u_npow==0.?1.:mix(pow(1.-dotNV,u_npow),pow(dotNV,u_npow),u_nfio);
+    }
     float alpha_raw = tA * tB * tC * depth_fade * fresnel * gM * u_total_alpha * v_alpha_sq * mix(1., floor(u_vfx_alpha*1000.)*.001,u_mesh_alpha);
-    if (alpha_raw <= u_alpha_cutoff + 1e-4) discard;
+    if (u_nativeMesh<.5 && alpha_raw <= u_alpha_cutoff + 1e-4) discard;
 
     // 5. Exact disassembled colour_overlay equation
     vec3 ov = cOv.rgb * mix(1.0, u_ov_strength, cOv.a);
@@ -1047,6 +1284,7 @@ uniform sampler2D u_tex;
 uniform vec3 u_rgb;
 uniform float u_alpha;
 uniform float u_premul;
+uniform float u_overlay_colour;
 uniform float u_emissive;
 uniform float u_add_mul;
 uniform float u_soft_factor;
@@ -1088,20 +1326,36 @@ void main() {
         soft=clamp((zd-zp)/(u_soft_factor+.001),0.,1.);
     }
     float a = clamp(t.a * u_alpha * soft, 0.0, 1.0);
-    if (a < 1e-4) discard;
+    // Exact disassembled fx_particle_vfx_main PS lines 267-293 (Photoshop Overlay when overlay_colour=true)
+    vec3 ov_rgb = mix(
+        vec3(1.0) - 2.0 * (vec3(1.0) - t.rgb) * (vec3(1.0) - u_rgb),
+        2.0 * t.rgb * u_rgb,
+        step(t.rgb, vec3(0.5))
+    );
+    vec3 base_rgb = (u_overlay_colour > 0.5) ? ov_rgb : t.rgb;
+    vec3 tint_rgb = (u_overlay_colour > 0.5) ? vec3(1.0) : u_rgb;
     if (u_mode == 1) {
         // DEFERRED_DECAL dark scorch (premultiplied alpha darkens ground, particle_mask = 0)
-        vec3 col = (u_premul>.5 ? min(t.rgb,vec3(t.a))*clamp(u_alpha,0.,1.) : t.rgb*a)*u_rgb;
+        if (a < 1e-4) discard;
+        vec3 col = (u_premul>.5 ? min(base_rgb,vec3(t.a))*clamp(u_alpha,0.,1.) : base_rgb*a)*tint_rgb;
         o_hdr = vec4(col, a);
         o_mask = vec4(0.0, 0.0, 0.0, 0.0);
     } else {
         // FULLRES_DEFERRED_ALPHA / DEFERRED_DECAL_EMISSIVE
-        vec3 covered=u_premul>.5 ? min(t.rgb,vec3(t.a))*clamp(u_alpha,0.,1.)*soft : t.rgb*a;
-        vec3 excess=u_premul>.5 ? clamp(t.rgb-vec3(t.a),0.,1.)*u_add_mul*soft : vec3(0.);
-        vec3 src_rgb=(covered*u_emissive+excess)*u_rgb;
-        float blend_a=a;
+        // Exact fx_particle_vfx_main PS L278-293 + L396-400 + L476-480:
+        // When pre_multiplied_alpha=true, WH3 NEVER discards t.a==0! Any RGB > t.a becomes
+        // pure additive excess (a straight-alpha white-RGB texture renders as solid colored squares!).
+        vec3 covered = (u_premul>.5 ? min(base_rgb,vec3(t.a))*clamp(u_alpha,0.,1.)*soft : base_rgb*a) * tint_rgb * u_emissive;
+        vec3 ex_base = (u_premul>.5) ? clamp(base_rgb - vec3(t.a), 0.0, 1.0) : vec3(0.0);
+        float ex_luma = dot(ex_base, vec3(0.2126, 0.7152, 0.0722));
+        float ex_w = clamp(ex_luma * u_alpha, 0.0, 1.0) * soft * clamp(u_add_mul, 0.0, 1.0);
+        vec3 excess = ex_base * tint_rgb * u_add_mul * ex_w * soft;
+        vec3 src_rgb = covered + excess;
+        if (a < 1e-4 && max(src_rgb.r, max(src_rgb.g, src_rgb.b)) < 1e-4) discard;
+        float blend_a = a;
+        float mask_a = max(a, ex_w);
         o_hdr = vec4(src_rgb, blend_a);
-        o_mask = vec4(a, 0.0, 0.0, a);
+        o_mask = vec4(mask_a, 0.0, 0.0, mask_a);
     }
 }
 """
@@ -1533,6 +1787,24 @@ class WH3TrueRenderer:
         g.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, ctypes.c_void_p(0))
         self.vao_quad = vao_q.value
 
+    def upload_decal(self,resolver,key):
+        import decal_mips
+        token=key+"|ground"
+        if token+"|C" in self.gpu_textures:return self.gpu_textures[token+"|C"]
+        raw=resolver.read(key)
+        if not raw or raw[84:88]!=b"DX10" or int.from_bytes(raw[128:132],"little")!=99:
+            return self.upload_texture(key,resolver.decode_dds_rgba_u8(key),tileable=False)
+        for mip,_,rgba in decal_mips.levels(raw):
+            h,w=rgba.shape[:2]
+            if mip==0:
+                tid=self.upload_texture(token,rgba,tileable=False)
+                self.gl.glBindTexture(GL_TEXTURE_2D,tid)
+            else:
+                self.gl.glTexImage2D(GL_TEXTURE_2D,mip,0x8C43,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,ctypes.c_void_p(rgba.ctypes.data))
+            if (max(rgba[0,:,3].max(),rgba[-1,:,3].max(),rgba[:,0,3].max(),rgba[:,-1,3].max())>1):
+                resolver.omissions.add(f"{key}: visible projection edge at mip {mip}")
+        return tid
+
     def upload_texture(self, key: str, rgba_u8: np.ndarray, tileable: bool = True) -> int:
         ckey = f"{key}|{'R' if tileable else 'C'}"
         if ckey in self.gpu_textures:
@@ -1553,7 +1825,10 @@ class WH3TrueRenderer:
         if key in self.gpu_meshes:
             return self.gpu_meshes[key]
         g = self.gl
-        inter = np.concatenate([parsed["pos"], parsed["uv"], parsed["nrm"], parsed["col"]], axis=1).astype(np.float32)
+        parts = [parsed["pos"], parsed["uv"], parsed["nrm"], parsed["col"]]
+        if "tbn" in parsed:
+            parts.append(parsed["tbn"])
+        inter = np.concatenate(parts, axis=1).astype(np.float32)
         inter = np.ascontiguousarray(inter)
         idx = np.ascontiguousarray(parsed["idx"], dtype=np.uint16)
 
@@ -1566,11 +1841,15 @@ class WH3TrueRenderer:
         g.glBufferData(GL_ARRAY_BUFFER, inter.nbytes, inter.ctypes.data_as(ctypes.c_void_p), GL_STATIC_DRAW)
         g.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo.value)
         g.glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.nbytes, idx.ctypes.data_as(ctypes.c_void_p), GL_STATIC_DRAW)
-        stride = 12 * 4
+        stride = inter.strides[0]
         g.glEnableVertexAttribArray(0); g.glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(0))
         g.glEnableVertexAttribArray(1); g.glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(12))
         g.glEnableVertexAttribArray(2); g.glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(20))
         g.glEnableVertexAttribArray(3); g.glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, stride, ctypes.c_void_p(32))
+        if "tbn" in parsed:
+            for location,offset in ((4,48),(5,60)):
+                g.glEnableVertexAttribArray(location)
+                g.glVertexAttribPointer(location,3,GL_FLOAT,GL_FALSE,stride,ctypes.c_void_p(offset))
         pos_arr = np.asarray(parsed["pos"], dtype=np.float32)
         bb_min = pos_arr.min(axis=0) if len(pos_arr) else np.zeros(3, dtype=np.float32)
         bb_max = pos_arr.max(axis=0) if len(pos_arr) else np.zeros(3, dtype=np.float32)
@@ -1611,20 +1890,21 @@ class WH3TrueRenderer:
         near, far = 0.25, 1200.0
         V = mat4_lookat(cam_eye, cam_target, np.array([0.0, 1.0, 0.0], dtype=np.float32))
         P = mat4_perspective(fov_deg, self.w / float(self.h), near, far)
-        VP = P @ V
+        VP = getattr(self,'capture_projection',P @ V)
         cam_right = V[0, :3].copy()
         cam_up = V[1, :3].copy()
 
-        # Gather active dynamic light for terrain pass
-        l_pos = np.array([0.0, 4.0, 0.0], dtype=np.float32)
-        l_col = np.zeros(3, dtype=np.float32)
-        l_rad = 0.0
+        active_lamps=[]
         for em in emitters:
-            if em.render_pass == "DEFERRED_DYNAMIC_LIGHT":
+            if em.render_pass == 'DEFERRED_DYNAMIC_LIGHT':
                 for p in em.simulate_particles(t_sec):
-                    l_pos = p["pos"]
-                    l_col = np.maximum(l_col, p["rgb"] * min(p["alpha"] * 0.12, 3.0))
-                    l_rad = max(l_rad, float(p["scale"][0]))
+                    rad=float(p['scale'][0])
+                    if rad>.1 and p['alpha']>0:
+                        active_lamps.append((p['pos'],p['rgb']*min(p['alpha']*.12,3.),rad))
+        if len(active_lamps)>32:
+            resolver.omissions.add('L2 terrain light budget exceeded: 32')
+            active_lamps=sorted(active_lamps,key=lambda x:float(max(x[1]))*x[2],reverse=True)[:32]
+        self.active_lamps=active_lamps
 
         # ==============================================================
         # STAGE 1: Real WH3 Shader Math + Real Blend Modes -> RGBA16F HDR
@@ -1651,12 +1931,15 @@ class WH3TrueRenderer:
         g.glDepthFunc(GL_LEQUAL)
         g.glDepthMask(GL_TRUE)
         g.glUseProgram(self.p_terrain)
+        self._u1f(self.p_terrain,"u_grid_test",float(getattr(self,"grid_test",False)))
         self._um4(self.p_terrain, "u_vp", VP)
         self._u3f(self.p_terrain, "u_ground_a", *self.env["ground_a"])
         self._u3f(self.p_terrain, "u_ground_b", *self.env["ground_b"])
-        self._u3f(self.p_terrain, "u_light_pos", *l_pos)
-        self._u3f(self.p_terrain, "u_light_col", *l_col)
-        self._u1f(self.p_terrain, "u_light_rad", l_rad)
+        self._u1i(self.p_terrain,'u_light_count',len(active_lamps))
+        for j,(pos,col,rad) in enumerate(active_lamps):
+            self._u3f(self.p_terrain,f'u_light_pos[{j}]',*pos)
+            self._u3f(self.p_terrain,f'u_light_col[{j}]',*col)
+            self._u1f(self.p_terrain,f'u_light_rad[{j}]',rad)
         g.glBindVertexArray(self.vao_terrain)
         g.glDrawArrays(GL_TRIANGLES, 0, 6)
 
@@ -1666,13 +1949,14 @@ class WH3TrueRenderer:
             draw_actor(VP)
 
         # Native rigid instances use the same emitter/carrier transforms as the ordinary mesh path.
-        native_draws = {"opaque": [], "lens": []}
+        native_draws = {"opaque": [], "lens": [], "dissolve": []}
         for em in emitters:
             entry=ws_cache.get(em.wsmodel)
             if not entry or not entry.get("native_kind"): continue
             wrap=mat4_trs(em.wrapper_pos, em.wrapper_rot_deg, np.full(3,em.wrapper_scale))
             for p in em.simulate_particles(t_sec):
-                if p["alpha"] <= 1e-4 or max(abs(p["scale"])) <= 1e-4: continue
+                if max(abs(p["scale"])) <= 1e-4: continue
+                if p["alpha"] <= 1e-4 and entry["native_kind"]!="dissolve": continue
                 model=mat4_trs(p["pos"],p["rot_deg"],p["scale"])
                 if "parent_rot_deg" in p:
                     model=mat4_trs(np.zeros(3),p["parent_rot_deg"],np.ones(3)) @ model
@@ -1688,6 +1972,7 @@ class WH3TrueRenderer:
                 gm=entry["gpu_mesh"]; self._um4(prog,"u_model",model)
                 g.glBindVertexArray(gm["vao"]);g.glDrawElements(GL_TRIANGLES,gm["icount"],GL_UNSIGNED_SHORT,ctypes.c_void_p(0))
             g.glDisable(GL_CULL_FACE)
+        nv.draw_rocks(self,native_draws["dissolve"],VP,cam_eye,t_sec)
         if ws_cache or any(em.has_soft_edge for em in emitters):
             # Real opaque depth copy for ps_main_distortion. Do not sample an attached depth texture.
             if not hasattr(self,"fbo_native_depth_copy"):
@@ -1707,9 +1992,9 @@ class WH3TrueRenderer:
         g.glDisable(GL_CULL_FACE)
         for pass_order in ("DEFERRED_DECAL", "DEFERRED_DECAL_EMISSIVE"):
             for em in emitters:
-                if em.render_pass != pass_order:
+                if em.custom_material or em.render_pass != pass_order:
                     continue
-                tex_id = self.upload_texture(em.diffuse_dds, resolver.decode_dds_rgba_u8(em.diffuse_dds), tileable=False)
+                tex_id = self.upload_decal(resolver,em.diffuse_dds)
                 g.glUseProgram(self.p_quad)
                 g.glActiveTexture(GL_TEXTURE0)
                 g.glBindTexture(GL_TEXTURE_2D, tex_id)
@@ -1725,15 +2010,19 @@ class WH3TrueRenderer:
                     ang = math.radians(float(p["rot_deg"][1]))
                     ax = np.array([math.cos(ang), 0.0, math.sin(ang)], dtype=np.float32) * rad
                     ay = np.array([-math.sin(ang), 0.0, math.cos(ang)], dtype=np.float32) * rad
-                    c_pos[1]+=self.slope*c_pos[0]; ax[1]=self.slope*ax[0];ay[1]=self.slope*ay[0]
+                    if em.follows_terrain:
+                        c_pos[1]+=self.slope*c_pos[0]; ax[1]=self.slope*ax[0];ay[1]=self.slope*ay[0]
+                    else:
+                        c_pos[1]+=float(p["pos"][1])
                     self._u3f(self.p_quad, "u_center", *c_pos)
                     self._u3f(self.p_quad, "u_axis_x", *ax)
                     self._u3f(self.p_quad, "u_axis_y", *ay)
                     self._u3f(self.p_quad, "u_rgb", *p["rgb"])
                     self._u1f(self.p_quad, "u_alpha", p["alpha"])
                     self._u1f(self.p_quad, "u_premul", 1.0 if em.pre_multiplied_alpha else 0.0)
+                    self._u1f(self.p_quad, "u_overlay_colour", 1.0 if em.overlay_colour else 0.0)
                     self._u1f(self.p_quad, "u_emissive", em.emissive_gain if em.has_ps_lighting else 1.0)
-                    self._u1f(self.p_quad, "u_add_mul", em.additive_blend_mul if em.has_ps_lighting else 0.0)
+                    self._u1f(self.p_quad, "u_add_mul", em.additive_blend_mul if em.has_ps_lighting else 1.0)
                     self._u1f(self.p_quad, "u_soft_factor", 0.0)
                     self._u2f(self.p_quad, "u_fb_grid", 1.0, 1.0)
                     self._u1f(self.p_quad, "u_fb_frame", 0.0)
@@ -1757,6 +2046,7 @@ class WH3TrueRenderer:
         self._u1f(self.p_mesh, "u_near", near)
         self._u1f(self.p_mesh, "u_far", far)
         self._u1f(self.p_mesh, "u_time", t_sec)
+        self._u1i(self.p_mesh,"u_overlayNoise",7)
         for ti, uname in enumerate(("u_tex_a", "u_tex_b", "u_tex_c", "u_tex_mask", "u_tex_overlay", "u_scene_depth", "u_tex_disp")):
             self._u1i(self.p_mesh, uname, ti)
         g.glActiveTexture(GL_TEXTURE0 + 5)
@@ -1765,7 +2055,14 @@ class WH3TrueRenderer:
         # Gather all active rigid draw instances and sort by WH3 exact order:
         # (material sort_override ascending, world-space Emitter Pivot distance to camera descending)
         rigid_draws = []
+        refractions = []
         for draw_idx, em in enumerate(emitters):
+            if em.custom_material and em.custom_material in ws_cache:
+                import l2_stock
+                entry=ws_cache[em.custom_material]
+                for p,M in l2_stock.emit_draws(em,entry,t_sec,resolver,cam_right,cam_up,mat4_trs):
+                    rigid_draws.append((entry["mat"]["sort_override"],-float(np.linalg.norm(M[:3,3]-cam_eye)),draw_idx,em,entry,p,M))
+                continue
             if em.etype != "continuous_rigid" or em.wsmodel not in ws_cache:
                 continue
             entry = ws_cache[em.wsmodel]
@@ -1773,7 +2070,9 @@ class WH3TrueRenderer:
             sort_ord = int(entry["mat"].get("sort_override", 255))
             M_wrap = mat4_trs(em.wrapper_pos, em.wrapper_rot_deg, np.array([em.wrapper_scale] * 3, dtype=np.float32))
             for p in em.simulate_particles(t_sec):
-                if p["alpha"] <= 1e-4 or np.max(np.abs(p["scale"])) <= 1e-4:
+                if np.max(np.abs(p["scale"])) <= 1e-4:
+                    continue
+                if p["alpha"] <= 1e-4 and "lrci" not in entry and nv.get_profile(entry["mat"])!=nv.MESH:
                     continue
                 M_local = mat4_trs(p["pos"], p["rot_deg"], p["scale"])
                 if "parent_rot_deg" in p:
@@ -1787,9 +2086,19 @@ class WH3TrueRenderer:
                 dist_cam = float(np.linalg.norm(piv_world - cam_eye))
                 rigid_draws.append((sort_ord, -round(dist_cam, 3), draw_idx, em, entry, p, M_world))
 
-        rigid_draws.sort(key=lambda item: (item[0], item[1], item[2]))
+        rigid_draws.sort(key=lambda item: (0 if item[4].get("lrci",{}).get("report",{}).get("technique") in ("GBUFFER","DEFERRED_OPAQUE") else 1,item[0],item[1],item[2]))
         last_ws = None
+        dx_started = False
         for _, _, _, em, entry, p, M_world in rigid_draws:
+            if "lrci" in entry:
+                if not dx_started:
+                    self.lrci.begin(self,VP,cam_eye,t_sec)
+                    dx_started=True
+                if entry["lrci"]["report"].get("technique")=="DISTORTION_VIEW":
+                    refractions.append((entry,M_world,p))
+                else:self.lrci.draw(self,entry["lrci"],M_world,p)
+                last_ws=None
+                continue
             gmesh = entry["gpu_mesh"]
             if em.wsmodel != last_ws:
                 last_ws = em.wsmodel
@@ -1800,6 +2109,13 @@ class WH3TrueRenderer:
                 self._u1f(self.p_mesh,"u_vertex_colour",float(pm.get("vertex_colour",1)))
                 self._u1f(self.p_mesh,"u_mesh_alpha",float(pm.get("vfx_mesh_alpha",1)))
 
+                pure = nv.get_profile(mat)==nv.MESH
+                self._u1f(self.p_mesh,"u_nativeMesh",float(pure))
+                if pure:
+                    self._u1f(self.p_mesh,"u_distortionSwitch",pm["colour_distortion_switch"])
+                    self._u1f(self.p_mesh,"u_contrast",pm["vertex_alpha_contrast"])
+                    g.glActiveTexture(GL_TEXTURE0+7)
+                    g.glBindTexture(GL_TEXTURE_2D,entry["tex_ids"]["t_xml_distortion_texture"])
                 # Bind 5 material texture slots + optional vertex displacement texture
                 for si, slot_name in enumerate(("t_xml_Texture_A", "t_xml_Texture_B", "t_xml_Texture_C", "t_xml_global_mask", "t_xml_colour_overlay")):
                     g.glActiveTexture(GL_TEXTURE0 + si)
@@ -1880,9 +2196,9 @@ class WH3TrueRenderer:
         g.glBindVertexArray(self.vao_quad)
 
         for em in emitters:
-            if em.render_pass not in ("FULLRES_DEFERRED_ALPHA", "HALF_RES_DEFERRED_ALPHA"):
+            if em.render_pass not in ("FULLRES_DEFERRED_ALPHA", "HALFRES_DEFERRED_ALPHA", "HALF_RES_DEFERRED_ALPHA"):
                 continue
-            if not em.diffuse_dds:
+            if em.custom_material or not em.diffuse_dds:
                 continue
             tex_id = self.upload_texture(em.diffuse_dds, resolver.decode_dds_rgba_u8(em.diffuse_dds), tileable=False)
             g.glActiveTexture(GL_TEXTURE0)
@@ -1896,8 +2212,12 @@ class WH3TrueRenderer:
                 sy = float(p["scale"][1]) * em.wrapper_scale
                 if sx <= 1e-4 or p["alpha"] <= 1e-4:
                     continue
-                p_world = (M_wrap @ np.array([p["pos"][0], p["pos"][1], p["pos"][2], 1.0], dtype=np.float32))[:3]
-                v_world = M_wrap[:3, :3] @ p["vel"]
+                if p.get("world_space"):
+                    p_world = p["pos"]
+                    v_world = p["vel"]
+                else:
+                    p_world = (M_wrap @ np.array([p["pos"][0], p["pos"][1], p["pos"][2], 1.0], dtype=np.float32))[:3]
+                    v_world = M_wrap[:3, :3] @ p["vel"]
                 if em.restriction == 2:
                     # Horizontal ground-aligned ring/quad
                     ax = np.array([sx, 0.0, 0.0], dtype=np.float32)
@@ -1923,8 +2243,9 @@ class WH3TrueRenderer:
                 self._u3f(self.p_quad, "u_rgb", *p["rgb"])
                 self._u1f(self.p_quad, "u_alpha", p["alpha"])
                 self._u1f(self.p_quad, "u_premul", 1.0 if em.pre_multiplied_alpha else 0.0)
+                self._u1f(self.p_quad, "u_overlay_colour", 1.0 if em.overlay_colour else 0.0)
                 self._u1f(self.p_quad, "u_emissive", em.emissive_gain if em.has_ps_lighting else 1.0)
-                self._u1f(self.p_quad, "u_add_mul", em.additive_blend_mul if em.has_ps_lighting else 0.0)
+                self._u1f(self.p_quad, "u_add_mul", em.additive_blend_mul if em.has_ps_lighting else 1.0)
                 cells=em.fb_cols*(1 if em.fb_row is not None or em.fb_random_row else em.fb_rows)
                 row=int(p["random_u"]*em.fb_rows)%em.fb_rows if em.fb_random_row else (em.fb_row or 0)
                 u=p["life_u"];rate=em.fb_loops[0]+u*(em.fb_loops[1]-em.fb_loops[0])
@@ -1937,6 +2258,7 @@ class WH3TrueRenderer:
                 self._u1f(self.p_quad,"u_fb_next",row*em.fb_cols+((int(frame)+1)%cells if em.fb_loop else min(int(frame)+1,cells-1)))
                 g.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
 
+        nv.draw_flow(self,emitters,resolver,t_sec,VP,cam_right,cam_up,mat4_trs,WH3_QUAD_VS)
         # Read back HDR + ParticleMask for quantitative telemetry!
         hdr_buf = np.empty((self.h, self.w, 4), dtype=np.float32)
         g.glReadPixels(0, 0, self.w, self.h, GL_RGBA, GL_FLOAT, hdr_buf.ctypes.data_as(ctypes.c_void_p))
@@ -2005,6 +2327,8 @@ class WH3TrueRenderer:
                 g.glBindVertexArray(gm["vao"]);g.glDrawElements(GL_TRIANGLES,gm["icount"],GL_UNSIGNED_SHORT,ctypes.c_void_p(0))
 
         # ==============================================================
+        for entry,model,p in refractions:
+            self.lrci.draw(self,entry["lrci"],model,p)
         # STAGE 2: Real WH3 Disassembled Bloom + Tone-Mapping + Sharpen
         # ==============================================================
         g.glDisable(GL_DEPTH_TEST)
@@ -2111,6 +2435,20 @@ def preload_wsmodels(renderer: WH3TrueRenderer, resolver: PackAssetResolver, emi
                 raw=resolver.read(em.anim_path)
                 root_tracks[em.anim_path]=(native_root_track.decode(raw) if native_root_track.matches_profile(raw) else None)
             em.root_track=root_tracks[em.anim_path]
+        if em.custom_material:
+            try:
+                raw=resolver.read(em.custom_material)
+                if not raw:raise ValueError("Missing custom particle material")
+                pm=parse_material_xml(raw)
+                if nv.get_profile(pm)==nv.FLOW:
+                    nv.prepare_particle(renderer,resolver,em,parse_material_xml)
+                elif em.custom_material not in ws_cache:
+                    import l2_stock
+                    mesh=l2_stock.quad()
+                    auto=l2_stock.prepare(renderer,resolver,mesh,pm,em.custom_material)
+                    ws_cache[em.custom_material]={"gpu_mesh":mesh["bounds"],"mat":pm,"lrci":auto}
+            except (ET.ParseError,ValueError,KeyError,TypeError) as exc:
+                resolver.omissions.add(f"{em.id}: {exc}")
         if not em.wsmodel or em.wsmodel in ws_cache:
             continue
         wraw = resolver.read(em.wsmodel)
@@ -2119,16 +2457,45 @@ def preload_wsmodels(renderer: WH3TrueRenderer, resolver: PackAssetResolver, emi
             continue
         try:
             wroot = ET.fromstring(wraw)
+            import l2_stock
             geo_p = norm_pack_path((wroot.findtext(".//geometry") or "").strip())
             mat_p = norm_pack_path((wroot.findtext(".//material") or "").strip())
-            graw = resolver.read(geo_p)
-            mraw = resolver.read(mat_p)
+            local={norm_pack_path(m.text.strip()) for m in wroot.findall(".//material") if m.text and resolver.target.has(m.text.strip())}
+            if len(local)==1:mat_p=next(iter(local))
+            graw = l2_stock.read(resolver,geo_p)
+            mraw = l2_stock.read(resolver,mat_p)
             if graw is None or mraw is None:
                 resolver.omissions.add("Missing geometry/material: "+em.wsmodel)
                 continue
+            mat = parse_material_xml(mraw)
+            profile=nv.get_profile(mat)
+            if (profile not in (nv.MESH,nv.DISSOLVE) and not native_rigid.kind(mat) and
+                    mat["shader"] != "shaders/wh_vfx_mesh_vertex_anim.xml.shader" and
+                    (mat["shader"]!="shaders/wh3_rigid_baked_fluid_simulation.xml.shader" or "t_xml_baked_uv" in mat["textures"])):
+                try:
+                    import lrci
+                    if len(local)>1:raise ValueError("Multiple target materials on one WSModel")
+                    mesh=l2_stock.geometry(graw,wroot,mat_p)
+                    try:
+                        auto=lrci.prepare(renderer,resolver,mesh,mat,mat_p)
+                    except ValueError:
+                        if not resolver.vanilla.locate(mat["shader"]):raise
+                        auto=l2_stock.prepare(renderer,resolver,mesh,mat,mat_p)
+                    if mat["shader"]=="shaders/wh3_rigid_baked_fluid_simulation.xml.shader":
+                        from vat_native import diagnose
+                        src=dict(uv=auto["state"]["vat"][1],idx=mesh["idx"])
+                        resolver.vat_diagnostics[em.wsmodel]=diagnose(mat,src,resolver,resolver.vat_geometry,em.wsmodel)
+                    ws_cache[em.wsmodel]={"gpu_mesh":mesh["bounds"],"mat":mat,"lrci":auto}
+                except (ValueError,KeyError,TypeError,OSError,ET.ParseError,struct.error,RuntimeError) as exc:
+                    resolver.omissions.add(f"LRCI: {mat['shader']} @ {em.wsmodel}: {exc}")
+                continue
             parsed_mesh = parse_rmv2_v7(graw)
             gpu_mesh = renderer.upload_rmv2(geo_p, parsed_mesh)
-            mat = parse_material_xml(mraw)
+            if profile in (nv.MESH,nv.DISSOLVE):
+                ids=nv.upload(renderer,resolver,mat,mraw,profile)
+                ws_cache[em.wsmodel]={"gpu_mesh":gpu_mesh,"mat":mat,"tex_ids":ids,
+                    "has_overlay":True,"native_kind":"dissolve" if profile==nv.DISSOLVE else None}
+                continue
         except (ValueError, ET.ParseError, struct.error) as exc:
             resolver.omissions.add(f"{em.wsmodel}: {exc}")
             continue
@@ -2157,6 +2524,20 @@ def preload_wsmodels(renderer: WH3TrueRenderer, resolver: PackAssetResolver, emi
             "tex_ids": tex_ids,
             "has_overlay": has_overlay, "native_kind": kind,
         }
+    import vfx_stability
+    for em in emitters:
+        if not em.wsmodel or em.wsmodel not in ws_cache:continue
+        entry=ws_cache[em.wsmodel]
+        name=entry["mat"]["shader"].split("/")[-1].removesuffix(".xml.shader")
+        bounds=entry["gpu_mesh"]
+        y=eval_axis_pair(em.pos_curves,"y",0.)+float(em.wrapper_pos[1])
+        scale=[eval_axis_pair(em.scale_curves,axis,0.,1.)*em.wrapper_scale for axis in "xyz"]
+        if (not em.anim_path and not em.orient_min[0] and not em.orient_min[2]
+            and not any(abs(v)>1e-5 for pts in em.force_a_curves.values() for _,v in pts)
+            and vfx_stability.plane([bounds["bb_min"],bounds["bb_max"]],y,scale)):
+            resolver.omissions.add(em.id+": flat carrier at terrain level. "+vfx_stability.GROUND_HINT)
+        if name in vfx_stability.OLD_GROUND:
+            resolver.omissions.add(em.id+": "+vfx_stability.GROUND_HINT)
     return ws_cache
 
 
@@ -2205,7 +2586,7 @@ def compute_camera_pair(cam_mode: str, emitters: list[ParsedEmitter], ws_cache: 
                         for cy in (b0[1], b1[1]):
                             for cz in (b0[2], b1[2]):
                                 pts_w.append((M_w @ np.array([cx, cy, cz, 1.0], dtype=np.float32))[:3])
-                elif em.render_pass in ("DEFERRED_DECAL", "DEFERRED_DECAL_EMISSIVE", "FULLRES_DEFERRED_ALPHA"):
+                elif em.render_pass in ("DEFERRED_DECAL", "DEFERRED_DECAL_EMISSIVE", "FULLRES_DEFERRED_ALPHA", "HALFRES_DEFERRED_ALPHA", "HALF_RES_DEFERRED_ALPHA"):
                     pw = (M_wrap @ np.array([p["pos"][0], p["pos"][1], p["pos"][2], 1.0], dtype=np.float32))[:3]
                     r_e = max(abs(float(p["scale"][0])), abs(float(p["scale"][1]))) * em.wrapper_scale * 0.6
                     pts_w.append(pw + np.array([r_e, r_e, r_e], dtype=np.float32))
@@ -2215,6 +2596,16 @@ def compute_camera_pair(cam_mode: str, emitters: list[ParsedEmitter], ws_cache: 
         c_min = np.percentile(arr, 2, axis=0)
         c_max = np.percentile(arr, 98, axis=0)
         ctr = 0.5 * (c_min + c_max)
+        if ws_cache and all("lrci" in e for e in ws_cache.values()) and all(em.wsmodel in ws_cache for em in emitters):
+            # Isolated stock samples range from sub-metre swirls to 600m bolts.
+            extent=c_max-c_min
+            size=max(0.9,float(extent[0])*.68,float(extent[1]),float(extent[2]))
+            def camera(slope,distance):
+                return ctr+np.array([0.,slope,1.],dtype=np.float32)*distance,ctr,45.
+            # Tall layered strikes need room above the near box corners as well as the ground.
+            if any(e['lrci']['report'].get('static_vertex_anim') for e in ws_cache.values()):
+                return camera(.83,size*1.94),camera(.21,size*1.66)
+            return camera(.72,size*1.5),camera(.24,size*1.28)
         span = np.maximum(c_max - c_min, np.array([6.0, 4.0, 6.0], dtype=np.float32))
         rad = float(max(span[0], span[1], span[2]) * 0.65)
         rad = min(max(rad, 6.0), 160.0)
@@ -2233,9 +2624,13 @@ def compute_camera_pair(cam_mode: str, emitters: list[ParsedEmitter], ws_cache: 
 
 
 def main():
-    ap = argparse.ArgumentParser(description="WH3 L2 pack-driven GPU preview")
+    if sys.argv[1:2]==['--external-port']:
+        from pathlib import Path
+        raise SystemExit(subprocess.call([sys.executable,'-B',str(Path(__file__).resolve().parent/'external_port/runner.py'),*sys.argv[2:]]))
+    ap = argparse.ArgumentParser(description="WH3 L2 pack-driven GPU preview", epilog="External: --external-port --help")
     ap.add_argument("--pack", required=True, help="Compiled PFH5 .pack path")
     ap.add_argument("--wrappers", required=True, help="Comma-separated wrapper VFX keys (without vfx/ or .xml)")
+    ap.add_argument("--ground-only",action="store_true",help="Isolate terrain decals and inspect their own peak times")
     ap.add_argument("--out-sheet", required=True, help="Output multi-phase multi-angle QA PNG sheet path")
     ap.add_argument("--diagnostic-strip", help="Optional output PNG showing Stage1(Raw) vs Bloom vs Stage2(WH3 Final)")
     ap.add_argument("--video", help="Optional output MP4 preview path")
@@ -2253,6 +2648,9 @@ def main():
     ap.add_argument("--video-fps", type=int, default=30)
     ap.add_argument("--slope-deg",type=float,default=0.,help="Diagnostic X slope in degrees (-35..35); not a CSC runtime simulation")
     args = ap.parse_args()
+    from pfh5 import guard_output
+    for target in (args.out_sheet, args.video, args.diagnostic_strip, args.telemetry_out):
+        if target: guard_output(target)
     if not -35<=args.slope_deg<=35: ap.error("--slope-deg range: -35..35")
 
     wkeys = [w.strip() for w in args.wrappers.split(",") if w.strip()]
@@ -2260,9 +2658,19 @@ def main():
 
     print(f"[WH3-L2] Loading compiled pack directly: {args.pack}")
     resolver, emitters = load_vfx_scene_from_pack(args.pack, wkeys)
+    if args.ground_only:
+        emitters=[e for e in emitters if e.render_pass in ("DEFERRED_DECAL","DEFERRED_DECAL_EMISSIVE") and not e.custom_material]
+        peaks=set()
+        for e in emitters:
+            keys=e.alpha_curves.get("alpha_min") or [(.5,1)]
+            peak=max(keys,key=lambda k:k[1])[0]
+            if peak in (0,1):peak=.5
+            peaks.add(round(e.wrapper_delay+(e.start_time+peak*e.particle_life_min)/e.wrapper_sim_speed,5))
+        peaks=sorted(peaks)
+        times=peaks if len(peaks)<=6 else [peaks[i] for i in np.linspace(0,len(peaks)-1,6,dtype=int)]
     for em in emitters:
         em.sample_spawn_box = args.sample_spawn_box
-        if not em.wsmodel and em.render_pass not in {"FULLRES_DEFERRED_ALPHA","HALF_RES_DEFERRED_ALPHA","DEFERRED_DECAL","DEFERRED_DECAL_EMISSIVE","DEFERRED_DYNAMIC_LIGHT","DISTORTION"}:
+        if not em.wsmodel and em.render_pass not in {"FULLRES_DEFERRED_ALPHA","HALFRES_DEFERRED_ALPHA","HALF_RES_DEFERRED_ALPHA","DEFERRED_DECAL","DEFERRED_DECAL_EMISSIVE","DEFERRED_DYNAMIC_LIGHT","DISTORTION"}:
             resolver.omissions.add(f"{em.id}: unhandled render pass {em.render_pass!r}")
     print(f"[WH3-L2] Loaded {len(emitters)} active emitters from wrappers={wkeys}")
 
@@ -2337,23 +2745,42 @@ def main():
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", args.video,
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        from l2_timing import FlashMeter
+        meters=[FlashMeter(),FlashMeter()]
         for fi in range(nframes):
             t = fi / float(args.video_fps)
             img1, _ = _render_aa(t, cam_tactical, 0)
             img2, _ = _render_aa(t, cam_ground, 0)
+            for meter,image in zip(meters,(img1,img2)):meter.add(image,fi)
             frame = np.concatenate([img1, img2], axis=1)
             proc.stdin.write(frame.tobytes())
+        resolver.stability["flash_frames"]=[m.frames for m in meters]
+        for n,meter in enumerate(meters):
+            if meter.repeated(args.video_fps):
+                resolver.omissions.add(f"Repeated single-frame luminance reversal, view {n}, frames {meter.frames[:8]}")
         proc.stdin.close()
         if proc.wait() != 0: raise RuntimeError(f"ffmpeg failed: {proc.returncode}")
         print(f"[WH3-L2] Rendered {nframes} frames ({args.video_fps}fps) -> {args.video}")
 
     if args.telemetry_out:
         os.makedirs(os.path.dirname(os.path.abspath(args.telemetry_out)), exist_ok=True)
+        auto={k:v["lrci"]["report"] for k,v in ws_cache.items() if "lrci" in v}
+        for k,row in auto.items():
+            if not row["visible_draws"]:
+                resolver.omissions.add("LRCI: no visible HDR output: "+row["shader"]+" @ "+k)
         summary = {
+            "lrci":auto,
+            "capture": dict(width=args.width, height=args.height, cam_mode=args.cam_mode,
+                            supersample=args.supersample, framing=args.framing_m, sample_box=args.sample_spawn_box,
+                            fps=args.video_fps if args.video else None, duration=args.video_duration if args.video else None,
+                            diag_time=args.diag_time),
             "pack": os.path.abspath(args.pack),
             "wrappers": wkeys,
             "env_preset": args.env,
+            "stability":resolver.stability,
             "env_params": renderer.env, "test_slope_degrees":args.slope_deg,
+            "native_profiles": sorted({nv.get_profile(v["mat"]) for v in ws_cache.values() if nv.get_profile(v["mat"])}
+                                     | ({nv.FLOW} if any(e.flow for e in emitters) else set())),
             "emitter_count": len(emitters), "uploaded_textures":len(renderer.gpu_textures),
             "omissions": sorted(resolver.omissions), "vat_vertex_fetch":resolver.vat_diagnostics,
             "rmv2_pivots": {k: v["gpu_mesh"]["pivot"] for k, v in ws_cache.items()},

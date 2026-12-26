@@ -182,7 +182,11 @@ def encode_bc7_srgb_dds(
             tileable=tileable, separate_alpha=separate_alpha,
         )
         with open(dds_tmp, "rb") as f:
-            data = f.read()
+            data = bytearray(f.read())
+        # Match 318/318 vanilla vfx.pack DX10:BC7_UNORM_SRGB headers bit-for-bit (miscFlags2 = 0)
+        if srgb_format and len(data) >= 148 and data[84:88] == b"DX10":
+            struct.pack_into("<I", data, 144, 0)
+        data = bytes(data)
         with open(out_dds_path, "wb") as f:
             f.write(data)
     info = {"path": out_dds_path, "bytes": len(data), "format": "DX10:BC7_UNORM_SRGB" if srgb_format else "DX10:BC7_UNORM"}
@@ -219,23 +223,70 @@ def encode_dxt5nm_distortion_dds(
     return {"path": out_dds_path, "bytes": len(data), "format": "DX10:BC3_UNORM", "border_audit": audit}
 
 
+VALID_VF_DIMS = (8, 16, 32)
+
+
+def _resample_volume_trilinear(vol_zyx3: np.ndarray, target_dim: int) -> np.ndarray:
+    """Trilinearly resample a 3D vector volume [D, H, W, 3] to [target_dim, target_dim, target_dim, 3]."""
+    src = np.asarray(vol_zyx3, dtype=np.float32)
+    sd, sh, sw, c = src.shape
+    if sd == target_dim and sh == target_dim and sw == target_dim:
+        return src
+    gz = np.linspace(0.0, max(sd - 1, 0), target_dim, dtype=np.float32)
+    gy = np.linspace(0.0, max(sh - 1, 0), target_dim, dtype=np.float32)
+    gx = np.linspace(0.0, max(sw - 1, 0), target_dim, dtype=np.float32)
+    z0 = np.floor(gz).astype(np.int32)
+    y0 = np.floor(gy).astype(np.int32)
+    x0 = np.floor(gx).astype(np.int32)
+    z1 = np.minimum(z0 + 1, sd - 1)
+    y1 = np.minimum(y0 + 1, sh - 1)
+    x1 = np.minimum(x0 + 1, sw - 1)
+    fz = (gz - z0)[:, None, None, None]
+    fy = (gy - y0)[None, :, None, None]
+    fx = (gx - x0)[None, None, :, None]
+    c000 = src[np.ix_(z0, y0, x0)]
+    c001 = src[np.ix_(z0, y0, x1)]
+    c010 = src[np.ix_(z0, y1, x0)]
+    c011 = src[np.ix_(z0, y1, x1)]
+    c100 = src[np.ix_(z1, y0, x0)]
+    c101 = src[np.ix_(z1, y0, x1)]
+    c110 = src[np.ix_(z1, y1, x0)]
+    c111 = src[np.ix_(z1, y1, x1)]
+    c00 = c000 * (1.0 - fx) + c001 * fx
+    c01 = c010 * (1.0 - fx) + c011 * fx
+    c10 = c100 * (1.0 - fx) + c101 * fx
+    c11 = c110 * (1.0 - fx) + c111 * fx
+    c0 = c00 * (1.0 - fy) + c01 * fy
+    c1 = c10 * (1.0 - fy) + c11 * fy
+    return (c0 * (1.0 - fz) + c1 * fz).astype(np.float32)
+
+
 def encode_vectorfield_3d_dds(vec_zyx3: np.ndarray, out_dds_path: str) -> bytes:
     """Encode a 3D velocity field (shape [D, H, W, 3] float32) into WH3-native
-    D3DFMT_A16B16G16R16F (FourCC=113) 3D Volume DDS matching vanilla vfx/vectorfields/*.dds.
-    """
-    d, h, w, c = vec_zyx3.shape
-    assert c == 3
-    rgba16 = np.zeros((d, h, w, 4), dtype=np.float16)
-    rgba16[:, :, :, :3] = vec_zyx3.astype(np.float16)
-    rgba16[:, :, :, 3] = np.float16(1.0)
+    D3DFMT_A16B16G16R16F (FourCC=113) 3D Volume DDS matching all 56/56 vanilla vfx/vectorfields/*.dds.
 
-    # DDS_HEADER (124 bytes after 'DDS ')
-    # flags: CAPS(0x1)|HEIGHT(0x2)|WIDTH(0x4)|PIXELFORMAT(0x1000)|DEPTH(0x800000)
-    flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x800000
-    pitch = w * 8  # 4 * 2 bytes per pixel
+    Warhammer3.exe VF_DDS_load (0x1ac43b4) hard-rejects any dimension < 8, and the 3D octree atlas
+    expects power-of-two cubes in {8, 16, 32}. Non-conforming volumes are trilinearly resampled.
+    """
+    arr = np.asarray(vec_zyx3, dtype=np.float32)
+    d, h, w, c = arr.shape
+    assert c == 3
+    if not (d == h == w and d in VALID_VF_DIMS):
+        src_max = max(d, h, w)
+        target_dim = 8 if src_max <= 11 else (16 if src_max <= 22 else 32)
+        arr = _resample_volume_trilinear(arr, target_dim)
+        d = h = w = target_dim
+
+    rgba16 = np.zeros((d, h, w, 4), dtype=np.float16)
+    rgba16[:, :, :, :3] = arr.astype(np.float16)
+    rgba16[:, :, :, 3] = np.float16(0.0)  # Exact match to all 56/56 vanilla WH3 vectorfields
+
+    # Exact vanilla WH3 3D Volume DDS header (verified across all 56/56 vfx/vectorfields/*.dds in vfx.pack)
+    flags = 0x800000  # DDSD_DEPTH
+    pitch = 0
     pf_flags = 0x4  # DDPF_FOURCC
     fourcc_a16b16g16r16f = 113
-    caps1 = 0x1000 | 0x8  # TEXTURE | COMPLEX
+    caps1 = 0x8  # DDSCAPS_COMPLEX
     caps2 = 0x200000  # DDSCAPS2_VOLUME
 
     header = bytearray(128)
@@ -245,7 +296,7 @@ def encode_vectorfield_3d_dds(vec_zyx3: np.ndarray, out_dds_path: str) -> bytes:
     struct.pack_into("<2I", header, 108, caps1, caps2)
 
     blob = bytes(header) + rgba16.tobytes()
-    os.makedirs(os.path.dirname(out_dds_path), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_dds_path)), exist_ok=True)
     with open(out_dds_path, "wb") as f:
         f.write(blob)
     return blob

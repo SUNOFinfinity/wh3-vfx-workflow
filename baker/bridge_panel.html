@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WH3 · Shader 接入台</title>
+<style>
+:root{--bg:#101717;--mint:#93e5c4;--ink:#eff6f1;--muted:#a0b7b0;--rule:#30413e;--mono:Consolas,monospace;--amber:#edbf7b}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 "Segoe UI","Microsoft YaHei",sans-serif;color:var(--ink);background:var(--bg)}
+button,input,select{color:inherit;font:inherit;background:none}button,select{cursor:pointer}button{border:0;padding:0}
+header,.top,.row,footer,.controls,.tabs,.title,nav{display:flex;align-items:center;gap:14px}
+header,.top,.title,footer{justify-content:space-between}header{padding:17px 3vw;border-bottom:1px solid var(--rule)}
+header .row{gap:19px}.logo{height:43px;width:45px}h1,h2,p{margin:0}h1{font-size:22px;font-weight:600}h2{font:600 25px/1.25 var(--mono);overflow-wrap:anywhere}
+small{color:var(--muted);font-size:13px}.cap{font:12px var(--mono);color:var(--mint);letter-spacing:1.5px}main{display:grid;grid-template-columns:clamp(345px,29vw,520px) minmax(0,1fr);height:calc(100dvh - 86px);min-height:560px}
+aside{background:#131e1e;border-right:1px solid var(--rule);display:flex;flex-direction:column;min-height:0}
+.tools{padding:22px 20px 11px}input,select{background:#0e1616;border:1px solid #38504b;border-radius:6px;padding:9px 11px;min-width:0;width:100%;outline:none}
+input:focus,select:focus,button:focus-visible{outline:1px solid var(--mint)}
+.controls{gap:10px;margin:10px 0}.controls select{font-size:14px;padding:7px}.top{margin-top:17px}
+#list,#body{overflow:auto;scrollbar-width:thin;scrollbar-color:#3b524d transparent}
+.item{display:block;width:100%;text-align:left;border-top:1px solid #253531;border-left:3px solid transparent;padding:13px 19px}
+.item b{font:15px/1.45 var(--mono);overflow-wrap:anywhere}.item div{margin-top:6px;display:flex;justify-content:space-between;gap:6px}
+.item:hover{background:#192d2a}.item.active{background:#1d3c34;border-left-color:var(--mint);color:var(--mint)}
+.item em{font-size:12px;color:var(--amber);font-style:normal}.item.active small{color:#b3d6c7}
+article{display:flex;flex-direction:column;min-width:0;min-height:0}#head,#body,footer,.tabs{padding-left:clamp(20px,3.2vw,65px);padding-right:clamp(20px,3.2vw,65px)}
+#head{padding-top:25px}article .cap{margin-bottom:10px}.path{color:var(--muted);font:14px/1.55 var(--mono);margin-top:8px;overflow-wrap:anywhere}
+.badge{display:inline-block;color:var(--amber);font-size:13px;padding:4px 9px;background:#3d3222;border-radius:4px;white-space:nowrap}
+.tabs{gap:28px;border-bottom:1px solid var(--rule);padding-top:17px}.tabs button{color:var(--muted);padding:10px 0 11px;white-space:nowrap;border-bottom:2px solid transparent}
+.tabs button.on{color:var(--mint);border-color:var(--mint)}#body{flex:1;padding-bottom:30px}
+.field{display:grid;grid-template-columns:minmax(170px,1.25fr) 66px minmax(190px,1fr);gap:15px;align-items:center;padding:10px 0;border-bottom:1px solid #263431}
+.field code,code,pre,input.val{font:15px/1.45 var(--mono);overflow-wrap:anywhere}.field small{font:13px var(--mono)}input.val,select.val{padding:7px 10px;color:var(--mint);background:#192724}
+.tex{grid-template-columns:minmax(140px,.75fr) 1.7fr}.tex code{font-size:14px}input:disabled{opacity:.7}
+.sub,.desc{padding:15px 0 8px;color:var(--muted);font-size:14px}.warn{color:var(--amber)}
+footer{padding-top:15px;padding-bottom:16px;border-top:1px solid var(--rule);background:#15221f;gap:16px}
+.btn{white-space:nowrap;border:1px solid #47605a;border-radius:6px;padding:9px 17px;font-size:14px}.btn:hover{border-color:var(--mint)}
+.primary{background:var(--mint);color:#112d26;border:none;font-weight:600}.primary:hover{background:#b2f6d9}
+#status{font-size:14px;color:var(--mint);overflow-wrap:anywhere}#status.warn{color:var(--amber)}
+pre{white-space:pre-wrap;color:#d4ece0;background:#172421;padding:19px;border-radius:6px}#empty{display:none;padding:35px}
+#body a{color:var(--mint)}#reset{color:var(--mint);font-size:14px;white-space:nowrap}
+@media(max-width:935px){main{grid-template-columns:310px minmax(0,1fr)}.field{grid-template-columns:1fr 45px;gap:8px}.val{grid-column:1/-1}.tex code{grid-column:1/-1}footer{flex-wrap:wrap}.tabs{gap:16px}header small{display:none}.title{flex-wrap:wrap}.controls{flex-wrap:wrap}}
+@media(max-width:730px){main{display:block;height:auto}aside{height:300px;border-bottom:1px solid var(--rule)}.tools{padding:10px 18px}.controls{flex-wrap:nowrap}.top{margin-top:4px}header{padding:14px 16px}.tabs{gap:18px;overflow:auto;font-size:14px}#body{max-height:52vh;min-height:220px}.btn{padding:8px 13px}footer{padding:13px 17px}.cap{font-size:11px}h1{font-size:19px}h2{font-size:19px}}
+
+.studio{padding:18px 0}.pair{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:9px 0 14px}
+.pair div{aspect-ratio:16/9;border-radius:6px;background-size:400% 200%;position:relative}
+.pair small{position:absolute;top:8px;left:8px;background:#101717b5;padding:1px 7px;border-radius:3px;color:white;font:13px var(--mono)}
+.times{display:flex;gap:6px;align-items:center;margin-bottom:14px}.times button{flex:1;font:14px var(--mono);background:#192d2a;padding:8px 0;border-radius:4px;color:#bfd3cb}
+.times button[aria-pressed=true]{background:var(--mint);color:#112d26}
+.studio summary{cursor:pointer;color:var(--mint);margin-top:9px}.studio p{font-size:14px;color:#c2d2ce;margin-top:5px}
+.tabs{overflow-x:auto;gap:21px;flex-shrink:0}nav{gap:10px}
+@media(max-width:1080px){.pair{grid-template-columns:1fr}footer{flex-wrap:wrap}.btn{padding:7px 10px}}
+</style>
+<header><div class="row"><svg class="logo" viewBox="0 0 48 48" stroke="#9fe7c5" stroke-width="1.7" fill="none"><path d="m24 2 21 13-21 13L3 15ZM3 24l21 13 21-13M3 33l21 13 21-13M24 2v26"/><path fill="#9fe7c5" d="m24 8 11 7-11 7-11-7Z"/></svg><div><div class="cap">WH3　/　SHADER BRIDGE</div><h1>着色器接入台</h1></div></div><small id="summary"></small><button class="btn" id="help">使用说明</button></header>
+<main><aside><div class="tools">
+<input id="query" aria-label="搜索" type="search" placeholder="搜索 Shader、参数、贴图…">
+<div class="controls"><select id="route" aria-label="接入路径"></select><select id="state" aria-label="筛选状态"><option value="">全部状态</option><option value="typed">专用材质</option><option value="dx">L2 程序匹配</option><option value="ready">默认贴图齐全</option><option value="fix">需补贴图</option><option value="edit">已调整</option></select></div>
+<div class="top"><small id="count"></small><small>按原版引用数排序</small></div></div><div id="list"></div></aside>
+<div id="empty">没有匹配项，请更换筛选条件。</div>
+<article><div id="head"></div><div class="tabs" id="tabs"></div><div id="body"></div>
+<footer><div id="status" aria-live="polite"></div><nav><button id="fixture" class="btn" hidden>载入预览参数</button><button id="reset">还原</button><button id="copy" class="btn">复制材质</button><button id="export" class="btn primary">导出 IR</button></nav></footer></article>
+</main>
+<script>
+const rows=/*PROFILES*/{}, $=id=>document.getElementById(id),esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const names=Object.keys(rows).sort((a,b)=>rows[b].use-rows[a].use||a.localeCompare(b)),routes={mesh:'网格',weighted:'蒙皮宿主',terrain:'场景宿主',particle:'粒子',decal:'贴花',private:'原创程序'};
+$('summary').textContent=names.filter(n=>rows[n].route!=='private').length+' 个原版模板　 /　 '+names.filter(n=>rows[n].route==='private').length+' 个原创模板　 /　 '+names.filter(n=>rows[n].lrci.status==='candidate').length+' 个 L2 程序匹配';
+$('route').innerHTML='<option value="">全部路径</option>'+Object.entries(routes).map(([k,t])=>'<option value="'+k+'">'+t+' · '+names.filter(n=>rows[n].route===k).length+'</option>').join('');
+const edits={};let key=rows.wh3_vfx_custom_basic?.sample?'wh3_vfx_custom_basic':rows.hl_ub_prism_e8?'hl_ub_prism_e8':names[0],tab=rows[key].sample?-1:0;
+const ns=names.filter(n=>rows[n].sample).length;
+if(ns)$('summary').textContent=names.filter(n=>rows[n].route!=='private').length+' 原版　 /　 '+names.filter(n=>rows[n].route==='private').length+' 原创　 /　 '+ns+' 组双机位实渲样片　 /　 未实机校准';
+const firstTab=()=>data().sample?-1:data().missing.length?1:0;
+const data=()=>rows[key],values=()=>edits[key]??={},changed=k=>Object.keys(edits[k]||{}).length;
+function status(t,w=false){$('status').textContent=t;$('status').className=w?'warn':''}
+function list(){
+ let q=$('query').value.toLowerCase().trim(),route=$('route').value,mode=$('state').value;
+ const filtered=names.filter(n=>{const r=rows[n];return (!route||route===r.route)&&(!q||JSON.stringify([n,r.label,r.usage,r.path,r.params,r.slots]).toLowerCase().includes(q))&&(!mode||(mode==='typed'?!!r.typed:mode==='dx'?r.lrci.status==='candidate':mode==='edit'?changed(n):mode==='fix'?r.missing.length:!r.missing.length))});
+ $('count').textContent=filtered.length+' 项';$('list').innerHTML=filtered.map(n=>{let r=rows[n];return '<button class="item '+(n===key?'active':'')+'" data-k="'+esc(n)+'"><b>'+esc(n)+'</b><div><small>'+routes[r.route]+'　'+(r.label?esc(r.label):r.typed?'专用材质':Object.keys(r.params).length+' 参数 / '+Object.keys(r.slots).length+' 槽位')+'</small>'+(r.lrci.status==='candidate'?'<small style="color:var(--mint)">L2 · DX11</small>':r.missing.length?'<em>需补图</em>':'')+'</div></button>'}).join('');
+ document.querySelector('article').style.display=filtered.length?'flex':'none';$('empty').style.display=filtered.length?'none':'block';
+ if(filtered.length&&!filtered.includes(key)){key=filtered[0];tab=firstTab();list();render()}
+}
+function spec(){
+ const r=data(), s=structuredClone(r.ir?r.ir.materials[key]:r.spec);
+ for(const [id,v] of Object.entries(values())){
+  const k=id.slice(1);
+  if(id[0]==='t'){if(!v.trim().toLowerCase().endsWith('.dds')||v.includes('..')||v.includes(':')||/^[\\/]/.test(v))throw Error(k+'：请使用包内 DDS 路径');s.texture_slots[k]=v.trim();continue}
+  let t=r.params[k][0];
+  if(t==='bool'){s.parameters[k]=v==='true';continue}
+  let a=v.split(/[,，]/).map(x=>x.trim()), count=Number(t.slice(5))||1;
+  if(a.length!==count||a.some(x=>!x||!Number.isFinite(Number(x))))throw Error(k+'：需要 '+count+' 个数值');
+  s.parameters[k]=count===1?Number(a[0]):a.map(Number)
+ }
+ for(const [k,[p]] of Object.entries(r.slots))if(r.missing.includes(p)&&!s.texture_slots[k])throw Error('请先补齐 '+k+' 的 DDS 路径');
+ return s
+}
+function report(){
+ if(data().typed){status('导出材质对象，按专用字段绑定。不加 bridge。');return}
+ try{spec();status(changed(key)?'已调整 '+changed(key)+' 项，导出后运行 L1 检查':(data().lrci.status==='candidate'?'导出后运行 L2，按实际出图判定':'暂不支持 L2 · 可做 L1 检查'))}
+ catch(e){status(e.message,true)}
+}
+function studioTab(r){
+ if(!r.sample)return false;
+ $('tabs').insertAdjacentHTML('afterbegin','<button data-i="-1" class="'+(tab===-1?'on':'')+'">L2 样片</button>');
+ if(tab!==-1)return false;
+ const {report:x,png}=r.sample, b=$('body'),tech=x.technique||'DEFERRED_ALPHA';
+ let note={weighted:'蒙皮使用绑定姿态，不含动作变形。',terrain:'场景贴图与高度使用预览环境。',decal:'地表使用平面法线。',particle:'独立粒子模拟，逐粒子计算透明度矩。',mesh:'仅绘制选中材质的模型部件。'}[r.route];
+ if(x.grid)note+=' 棋盘背景用于观察折射偏移。';
+ if(r.typed)note+=' 此处用原版材质单独驱动，导出的专用模板需另行检查。';
+ if(r.fixture)note+=' <span class="warn">样片调整了输入。用「载入预览参数」应用。</span>';
+ b.innerHTML='<section class="studio"><div class="title"><span class="cap">'+esc(tech)+'</span><small>DX11 WARP　/　'+(r.typed?'原版材质':'沙箱回读')+'</small></div>'+
+ '<div class="pair"><div><small>A</small></div><div><small>B</small></div></div>'+
+ '<div class="times">'+x.times.map((t,i)=>'<button data-t="'+i+'">'+Number(t).toFixed(2)+' s</button>').join('')+'</div>'+
+ '<p>'+note+'</p><p>固定样片，改动后请导出并重新渲染。灯光、场景输入和顶点处理以实机为准。</p>'+
+ '<details><summary>查看样片参数与渲染记录</summary><pre>'+esc(JSON.stringify(x,null,2))+'</pre></details></section>';
+ const pair=[...b.querySelectorAll('.pair div')], times=[...b.querySelectorAll('.times button')];
+ pair.forEach(v=>v.style.backgroundImage='url(data:image/png;base64,'+png+')');
+ function show(i){pair.forEach((v,j)=>v.style.backgroundPosition=(100*i/3)+'% '+(100*j)+'%');times.forEach((t,j)=>t.setAttribute('aria-pressed',String(i===j)))}
+ times.forEach((t,i)=>t.onclick=()=>show(i));
+ const score=x.times.map((_,i)=>x.compare[i][1]+x.compare[i+4][1]);
+ show(score.indexOf(Math.max(...score)));b.scrollTop=0;report();return true
+}
+function render(){
+ const r=data(),priv=r.route==='private';
+ $('fixture').hidden=!r.fixture;
+ $('reset').hidden=!!r.typed;
+ if(r.typed){
+  $('export').textContent='导出材质 JSON';
+  $('head').innerHTML='<div class="cap">'+routes[r.route]+'　/　专用材质</div><div class="title"><h2>'+esc(key)+'</h2></div><div class="path">'+esc(r.path)+'</div>';
+  $('tabs').innerHTML='<button data-i="0" class="'+(tab===-1?'':'on')+'">专用材质 JSON</button>';
+  if(studioTab(r))return;
+  $('body').innerHTML='<p class="desc">接线</p><code>'+esc(r.typed.binding)+'</code><p class="desc">L2 范围</p><code>'+esc(r.typed.l2)+'</code><p class="desc">'+(r.typed.required_atlases?'请在 IR 绑定位置、法线、UV 三张图集，按实际帧率和帧数修改。':'放入 materials，改为自己的唯一包内路径，再按字段调整。')+'</p><pre>'+esc(JSON.stringify(spec(),null,2))+'</pre>';
+  $('body').scrollTop=0;report();return
+ }
+  $('export').textContent=priv?'导出材质 JSON':'导出 IR';
+ $('head').innerHTML='<div class="cap">'+routes[r.route]+'　/　'+(priv?'私有 PS · '+esc(r.example[1])+' 个变体':r.count+' 份来源材质 · '+r.use+' 个原版引用')+'</div><div class="title"><h2>'+esc(key)+'</h2><span class="badge">'+(r.lrci.status==='candidate'?'L2 程序匹配 · 待校准':'仅 L1 沙箱')+'</span></div><div class="path">'+esc(r.path)+'</div>';
+ $('tabs').innerHTML=['参数 '+Object.keys(r.params).length,'贴图 '+Object.keys(r.slots).length,'绑定来源','材质 JSON'].map((s,i)=>'<button data-i="'+i+'" class="'+(tab===i?'on':'')+'">'+s+'</button>').join('');
+ if(studioTab(r))return;
+ const b=$('body');let h='';
+ const guide=r.label?'<p class="desc"><strong>'+esc(r.label)+'</strong><br>'+esc(r.usage)+'<br>共享库随沙箱编译；只需将导出的材质绑定到刚性网格。</p>':'';
+ if(tab<2){
+  let tex=tab===1,fields=Object.entries(tex?r.slots:r.params);
+  h='<p class="sub">'+(tex?'填写包内 DDS 路径。数组与场景输入不可改写。':'向量用逗号分隔。只导出修改项，其余沿用原材质。')+'</p>';
+  for(let [k,d] of fields){
+   let id=(tex?'t':'p')+k,orig=tex?d[0]:d[1],v=values()[id]??orig, miss=tex&&r.missing.includes(orig);
+   h+='<label class="field '+(tex?'tex':'')+'"><code class="'+(miss?'warn':'')+'">'+esc(k)+(miss?' · 缺图':'')+'</code>'+(!tex?'<small>'+d[0]+'</small>':'');
+   let at=' class="val" data-id="'+esc(id)+'" data-ori="'+esc(orig)+'" aria-label="'+esc(k)+'"';
+   h+=(!tex&&d[0]==='bool'?'<select '+at+'>'+['true','false'].map(k=>'<option '+(k===v?'selected':'')+'>'+k+'</option>').join('')+'</select>':'<input '+at+' value="'+esc(v)+'" '+(tex&&(d[1].auto_array==='1'||!orig.toLowerCase().endsWith('.dds'))?'disabled':'')+'>')+'</label>'
+  }
+  if(!fields.length)h+='<div class="desc">此实例没有暴露可修改的'+(tex?'贴图。':'参数。')+'请在「绑定来源」查看其程序和引用。</div>';
+ }else if(tab===2){
+  h=(priv?[r.label?'共享库引用':'IR 内的输入包','私有像素程序变体','独立声明','材质 ID']:['原版特效键','特效库','发射器','模型 / 挂接路径']).map((t,i)=>'<p class="desc">'+t+'</p><code>'+esc(r.example[i])+'</code>').join('');
+  h+='<p class="desc">L2 自动接入</p><code>'+esc(r.lrci.reason||('D3D11 WARP · '+r.lrci.program.entry+' · '+r.lrci.program.parameter_bytes+' B PS 参数 · '+(r.lrci.program.technique||'DEFERRED_ALPHA')))+'</code>';
+  if(!priv)h+='<p class="desc">导出入口</p><code>'+r.ir.host_binding.wrappers[0].vfx_key+'</code>';
+  else if(!r.label)h+='<p class="desc">导出的材质对象与供体包配合使用。仅导入所选材质的私有依赖，忽略供体内的原版事件和特效入口。</p>';
+ }else{try{h='<pre>'+esc(JSON.stringify(spec(),null,2))+'</pre>'}catch(e){h='<p class="desc warn">'+esc(e.message)+'</p>'}}
+ b.innerHTML=guide+h;b.scrollTop=0;report();
+}
+$('body').oninput=e=>{let t=e.target,k=t.dataset.id;if(!k)return;if(t.value===t.dataset.ori)delete values()[k];else values()[k]=t.value;report()};
+$('list').onclick=e=>{let b=e.target.closest('button');if(b){key=b.dataset.k;tab=firstTab();list();render()}};
+$('tabs').onclick=e=>{if(e.target.dataset.i){tab=+e.target.dataset.i;render()}};
+$('fixture').onclick=()=>{
+ const p=data().fixture;
+ if(!p)return;
+ if(changed(key)&&!confirm('用预览参数替换当前模板的改动？'))return;
+ edits[key]={};
+ for(const [k,v] of Object.entries(p.parameters||{}))values()['p'+k]=String(v);
+ for(const [k,v] of Object.entries(p.texture_slots||{}))values()['t'+k]=v;
+ tab=Object.keys(p.parameters||{}).length?0:1;list();render();status('已载入演示参数，可检查或还原。导出 IR 会保留这些改动。')
+};
+$('reset').onclick=()=>{delete edits[key];list();render()};
+$('export').onclick=()=>{try{
+ let s=spec(),d=structuredClone(data().ir);if(d)d.materials[key]=s;
+ let blob=new Blob([JSON.stringify(d||s,null,2)],{type:'application/json'});
+ const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=d?'manifest.json':key+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+ status(data().typed?'已导出专用材质，请绑定到项目 IR。':d?'将 manifest.json 放入独立 IR 目录后再编译。':data().label?'已导出共享库材质，无需复制供体。':'将材质加入 IR，并保留对应供体包。')
+ }catch(e){status(e.message,true)}};
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText(JSON.stringify(spec(),null,2));status('已复制材质对象')}catch{tab=3;render()}};
+$('help').onclick=()=>{alert('原版：选材质，调整参数或贴图，导出 manifest.json 到空目录。L2 程序匹配用 preview_ir.py --ir 目录 --out-dir 新目录 --keep-sandbox-pack 出片。仅检查 L1 时改用 --bridge-only。候选仅表示着色程序匹配，宿主与实机效果另验。\\n\\n原创：导出材质 JSON，放进现有 IR 的 materials 并绑定网格。已登记程序由本机库解析。外部供体路径相对 IR。\\n\\n此页只生成沙箱输入，不发布、不渲染。专用材质导出材质 JSON，不附带宿主。'.replaceAll('\\n','\n'))};
+for(const id of ['query','route','state'])$(id).oninput=()=>{list();$('list').scrollTop=0};
+list();render();if(ns)$('list').querySelector('.active')?.scrollIntoView({block:'nearest'})
+</script></html>

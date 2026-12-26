@@ -3,7 +3,7 @@
 1. 在目标 PFH5 的 `land_units_tables` 查单位的 `man_animation`；有 personality override 时同时查 junction 与 `battle_personalities_tables`。用 `battle_animations_table_tables` 对照骨架。DB 由 RPFM 按本机 WH3 schema 导出；显示的是本包行，不等于游戏中全部继承关系。单位 DB 只在依赖包时，给出具体表名或动作虚拟路径并注明证据。
 2. 在 `animations/database/battle/bin` 查同表名的 v4 fragment：每个槽记录数值 ID、武器集合、选取权重以及各变体的 anim/meta/sound 三条路径。名称依赖枚举版本；脚本默认使用 AssetEditor 的 `Warhammer3AnimationSlots_dlc24.txt`，可用 `WH3_SLOT_FILE` 指向匹配版本。不要用相邻版本的名字反推编号。
 3. 对每个虚拟名列出外层松散条目及全部 animpack 副本。animpack 是有序记录：小端 u32 数量、u16 字节长度 + UTF-8 名、u32 内容长度 + 内容。只在查找时忽略斜杠/大小写，不改成员原名和顺序。本机实包中，同一 fragment 在松散 `.bin` 与 `.animpack` 中各一份。文化、启用 MOD 与加载顺序会改变实机选中的来源；离线无法证明全局优先级。副本一致才继续，不一致先定位实际加载集合，不赌哪份覆盖。
-4. clip 或 bind 不在目标包时，按 `--game-data` 或 baker 的只读目录查 `anim*.pack`，优先查已知散项再查文化容器。例如本机骨架来自 `anim2.pack::animations/skeletons/humanoid07c.anim`。检查 clip 骨名、父子关系和 fragment 骨架。没有 fragment 的独立 `.anim` 允许直接提取；同名 META 只是候选，可显式传 `--anim-meta`、`--sound-meta`，不能凭同名关系回写。
+4. clip 或 bind 不在目标包时，按 `--game-data` 或 baker 的只读目录查 `anim*.pack`，优先查已知散项再查文化容器。例如骨架可来自 `anim2.pack::animations/skeletons/humanoid07c.anim`。检查 clip 骨名、父子关系和 fragment 骨架。没有 fragment 的独立 `.anim` 允许直接提取；同名 META 只是候选，可显式传 `--anim-meta`、`--sound-meta`，不能凭同名关系回写。
 5. 外观走另一条链：单位 → `unit_variants` → `variants.variant_filename` → VMD 的 SLOT → `.wsmodel` → LOD / part 对应 RMV2 与材质 → DDS。以变体的实际 scale 或名义尺度导出，记录 scale_variation；马匹、随机装备、多候选部位不能全部叠在一起冒充一个单位。
 
 ## 用原标签读 META，按已知版本写

@@ -156,11 +156,14 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["source_npz", "rmv2_pack_path", "wsmodel_pack_path", "material_id", "uv_v_direction"],
+        "required":["wsmodel_pack_path","material_id"],
+        "oneOf":[{"required":["source_npz","rmv2_pack_path","uv_v_direction"],"not":{"required":["stock_wsmodel"]}},
+                 {"required":["stock_wsmodel"],"maxProperties":3}],
         "additionalProperties": false,
         "properties": {
           "rigid_root_bone": { "const":"building" },
           "donor_profile": {"type":"string","enum":["cylinder","sphere","plane"],"default":"cylinder","description":"Verified v7 static LOD0 donors only; sphere inherits 10000m LOD distance, plane and cylinder 5000m. All rebuild bounds and reset pivot."},
+          "stock_wsmodel":{"type":"string","description":"Retain original geometry; replace only matching material references."},
           "source_npz": { "type": "string", "description": "Relative path to .npz with vertices, indices, normals, uvs, optional colors/coverage" },
           "rmv2_pack_path": { "type": "string", "pattern": "^vfx/.*\\.rigid_model_v2$" },
           "wsmodel_pack_path": { "type": "string", "pattern": "^vfx/.*\\.wsmodel$" },
@@ -180,19 +183,27 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["pack_path", "shader", "glow_colour", "glow_strength", "total_alpha_strength"],
+        "required": ["pack_path", "shader"],
+        "allOf":[
+          {"if":{"required":["bridge"]},"then":{"properties":{"shader":{"not":{"enum":["wh_vfx_mesh", "wh3_vfx_rigid_emissive_dissolve", "fx_animated_uvs_custom", "wh_vfx_mesh_vertex_anim", "wh3_rigid_baked_fluid_simulation", "vfx_rigid_unlit_emissive_fresnel", "wh3_vfx_distortion_mesh"]}}}},"else":{"properties":{"shader":{"enum":["wh_vfx_mesh", "wh3_vfx_rigid_emissive_dissolve", "fx_animated_uvs_custom", "wh_vfx_mesh_vertex_anim", "wh3_rigid_baked_fluid_simulation", "vfx_rigid_unlit_emissive_fresnel", "wh3_vfx_distortion_mesh"]}}}},
+          {"if":{"required":["bridge"],"properties":{"bridge":{"const":"private"}}},"then":{"required":["shader_bundle","stock_material"]},"else":{"not":{"required":["shader_bundle"]}}}
+        ],
+        "if": {"anyOf":[{"required":["bridge"]},{"properties":{"shader":{"enum":["wh_vfx_mesh","fx_animated_uvs_custom","wh3_vfx_rigid_emissive_dissolve"]}}}]},
+        "then": {"properties": {
+          "stock_material": {"type":"string"},
+          "parameters": {"type":"object"},
+          "texture_slots": {"type":"object","additionalProperties":{"type":"string"}}
+        }},
+        "else": {"required":["glow_colour","glow_strength","total_alpha_strength"],"not":{"anyOf":[{"required":["stock_material"]},{"required":["parameters"]},{"required":["texture_slots"]}]}},
         "additionalProperties": false,
         "properties": {
           "pack_path": { "type": "string", "pattern": "^vfx/.*\\.xml\\.material$" },
-          "shader": {
-            "type": "string",
-            "enum": [
-              "wh_vfx_mesh_vertex_anim",
-              "wh3_rigid_baked_fluid_simulation",
-              "vfx_rigid_unlit_emissive_fresnel",
-              "wh3_vfx_distortion_mesh"
-            ]
-          },
+          "shader":{"type":"string","pattern":"^[a-z0-9_]+$"},
+          "bridge":{"enum":["vanilla","private"]},
+          "shader_bundle":{"type":"string","description":"IR-relative private PFH5, or reserved __wh3_builtin__/<installed shader>.pack (exact catalog match only)."},
+          "stock_material": { "type":"string", "description":"Optional installed vanilla material of the same shader." },
+          "parameters": { "type":"object", "description":"Exact case-sensitive stock parameter names; values are typed." },
+          "texture_slots": { "type":"object", "additionalProperties":{"type":"string"} },
           "tex_a": { "type": "string" },
           "tex_b": { "type": "string" },
           "tex_c": { "type": "string" },
@@ -257,6 +268,8 @@
           "anim_source": { "type":"string" },
           "anim_pack_path": { "type":"string","pattern":"^animations/.*\\.anim$" },
           "anim_speed": { "type":"number","exclusiveMinimum":0 },
+          "continuous_density": {"type":"number","exclusiveMinimum":0,"maximum":4,"description":"Volume coverage exponent for already layered clouds."},
+          "continuous_layer": {"type":"string","minLength":1,"description":"Static snapshots sharing one opacity track within this wrapper. Excludes clocks and intentional pulses."},
           "mesh_id": { "type": "string" },
           "start_time": { "type": "number", "minimum": 0 },
           "life_time": { "type": "number", "exclusiveMinimum": 0 },
@@ -287,13 +300,13 @@
         "required": [
           "name",
           "wrapper_vfx_key",
-          "texture_id",
           "render_pass",
-          "pre_multiplied_alpha",
           "start_time",
-          "duration",
-          "velocity_stretch_mul",
-          "velocity_stretch_cap"
+          "duration"
+        ],
+        "oneOf":[
+          {"required":["texture_id","pre_multiplied_alpha","velocity_stretch_mul","velocity_stretch_cap"],"properties":{"render_pass":{"enum":["FULLRES_DEFERRED_ALPHA","HALF_RES_DEFERRED_ALPHA"]}},"not":{"required":["custom_material_id"]}},
+          {"required":["custom_material_id"],"properties":{"render_pass":{"enum":["FULLRES_DEFERRED_ALPHA","DEFERRED_DECAL","DEFERRED_DECAL_EMISSIVE"]}},"not":{"required":["texture_id"]}}
         ],
         "additionalProperties": false,
         "properties": {
@@ -301,12 +314,18 @@
           "wrapper_vfx_key": { "type": "string" },
           "template_emitter": { "type": "string" },
           "texture_id": { "type": "string" },
+          "custom_material_id": {"type":"string","description":"Bind a registered particle material via ps_custom_shader; route and render pass are checked by the IR validator."},
           "render_pass": {
             "type": "string",
-            "enum": ["FULLRES_DEFERRED_ALPHA", "HALF_RES_DEFERRED_ALPHA"]
+            "enum": ["FULLRES_DEFERRED_ALPHA", "HALF_RES_DEFERRED_ALPHA", "DEFERRED_DECAL", "DEFERRED_DECAL_EMISSIVE"]
           },
           "pre_multiplied_alpha": { "type": "boolean" },
+          "overlay_colour": { "type": "boolean", "default": false, "description": "WH3 ps_texture Photoshop Overlay blend (WARNING: white texture cores ignore vertex tint when true!)" },
           "omit_ps_lighting": { "type": "boolean", "default": true },
+          "enable_simple_lighting": { "type": "boolean", "default": false, "description": "Only effective when ps_lighting is kept; false prevents battle sun/sky tinting emissive particles." },
+          "enable_collisions": { "type": "boolean", "default": false, "description": "WH3 screen-depth collision; false prevents particles bouncing/dying against character/weapon meshes." },
+          "simulation_space": { "type": "string", "enum": ["world", "local_position", "local"], "description": "Particle simulation frame: world (<NONE>), local_position (LOCAL_SPACE_POSITION_ONLY), local (LOCAL_SPACE_POSITION_ROTATION)." },
+          "continuous_respawn": { "type": "boolean", "default": false },
           "start_time": { "type": "number", "minimum": 0 },
           "duration": { "type": "number", "exclusiveMinimum": 0 },
           "particle_life": {
@@ -330,6 +349,7 @@
           "velocity_xyz": { "$ref": "#/$defs/vec3" },
           "velocity_radial": { "type": "number", "default": 0.0 },
           "gravity": { "type": "number", "default": 0.0 },
+          "force_xyz": { "$ref": "#/$defs/vec3", "description": "Optional world-space constant acceleration in m/s^2 (scaled by 100 into WH3 cm/s^2 ForceA)." },
           "drag": { "type": "number", "minimum": 0, "default": 0.0 },
           "size_curve": { "$ref": "#/$defs/scalar_curve" },
           "colour_curve": { "$ref": "#/$defs/vec3_curve" },
@@ -347,10 +367,12 @@
           "flipbook_fps": { "type": "number", "minimum": 1, "maximum": 120, "default": 24.0 },
           "velocity_stretch_mul": { "type": "number", "minimum": 0, "maximum": 4.0 },
           "velocity_stretch_cap": { "type": "number", "minimum": 0, "maximum": 14.0 },
-          "vectorfield_texture_id": { "type": "string" },
-          "vectorfield_size": { "type": "number", "minimum": 1, "maximum": 300, "default": 40.0 },
-          "vectorfield_strength": { "type": "number", "minimum": 0, "maximum": 200, "default": 25.0 },
-          "vectorfield_tightness": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.65 }
+          "vectorfield_texture_id": { "type": "string", "description": "Emits WH3 VectorFieldStrId pointing to a power-of-two {8,16,32} cube FourCC=113 3D DDS." },
+          "vectorfield_size": { "type": "number", "exclusiveMinimum": 0, "maximum": 300, "default": 40.0 },
+          "vectorfield_strength": { "type": "number", "minimum": 0, "maximum": 200, "default": 0.25, "description": "WH3 multiplies XML VectorFieldStrength by 30.0 (m/s^2 per unit voxel magnitude; vanilla p50=0.10, p90=0.93)." },
+          "vectorfield_tightness": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.0, "description": "Per-frame 60Hz velocity alignment lerp toward VF direction (values > 0.35 collapse radial spread into a 1D ribbon; default 0.0 preserves dispersion)." },
+          "vectorfield_offset_xyz": { "$ref": "#/$defs/vec3", "description": "Optional VectorFieldPosition local offset in metres." },
+          "vectorfield_tiled": { "type": "boolean", "default": false, "description": "Maps to WH3 TiledVectorField (frac vs saturate UVW)." }
         }
       }
     },
@@ -383,6 +405,7 @@
           "start_time": { "type": "number", "minimum": 0 },
           "life_time": { "type": "number", "exclusiveMinimum": 0 },
           "radius_curve": { "$ref": "#/$defs/scalar_curve" },
+          "offset_xyz": { "$ref": "#/$defs/vec3" },
           "rotation_speed_deg": { "type": "number", "default": 0.0 },
           "colour_curve": { "$ref": "#/$defs/vec3_curve" },
           "alpha_curve": { "$ref": "#/$defs/scalar_curve" },

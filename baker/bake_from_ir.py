@@ -53,6 +53,7 @@ from rmv2_compiler import (
     build_wh_vfx_mesh_vertex_anim_material,
     build_wsmodel,
 )
+import vfx_stability as stability
 from spec_validator import validate_ir, validate_pack
 from vfx_xml_compiler import (
     DonorVfxBank,
@@ -104,15 +105,36 @@ def _load_texture_array(path: str) -> np.ndarray:
     return np.asarray(im, dtype=np.float32) / 255.0
 
 
+PARTICLE_DIFFUSE_USAGES = ("decal_emissive", "decal_scorch", "particle_optical", "particle_flipbook")
+
+
+def _wh3_diffuse_bucket_size(w: int, h: int) -> tuple[int, int]:
+    """Warhammer3.exe 0x1a6b5d1 (cmp ebx, 3; jae fail) only allows 3 sorted diffuse Texture2DArray
+    resolutions matching vanilla vfx_desc.pack (512, 1024, 2048). Any 256x256 particle diffuse steals
+    Bucket 0 and drops ALL 2048x2048 vanilla VFX into solid white squares!"""
+    dim = max(int(w), int(h))
+    if dim <= 512:
+        return (512, 512)
+    if dim <= 1024:
+        return (1024, 1024)
+    return (2048, 2048)
+
+
 def _compile_single_texture(ir_dir: str, tid: str, tspec: dict, tex_cache_dir: str) -> tuple[str, str, bytes]:
     src = os.path.join(ir_dir, tspec["source_path"])
     vpath = norm_pack_path(tspec["pack_path"])
     fmt = tspec["format"]
     usage = tspec["usage"]
+    is_particle_diffuse = usage in PARTICLE_DIFFUSE_USAGES
 
     # Content-hash disk cache (5x-10x faster iteration when tweaking curves/materials!)
     h = hashlib.sha256()
-    h.update(b"wh3_dds_cache_rect_v5|" if tspec.get("target_size",[1,1])[0]!=tspec.get("target_size",[1,1])[1] else b"wh3_dds_cache_v2|")
+    if usage in ("decal_scorch","decal_emissive"):
+        h.update(b"sealed_ground_mips_v1")
+    if is_particle_diffuse:
+        h.update(b"wh3_dds_cache_diffuse3b_v6|")
+    else:
+        h.update(b"wh3_dds_cache_rect_v5|" if tspec.get("target_size",[1,1])[0]!=tspec.get("target_size",[1,1])[1] else b"wh3_dds_cache_v2|")
     with open(src, "rb") as f:
         h.update(f.read())
     if fmt in ("BC7_UNORM","A32B32G32R32F_2D"):h.update(b"native-layout-v4")
@@ -147,11 +169,18 @@ def _compile_single_texture(ir_dir: str, tid: str, tspec: dict, tex_cache_dir: s
         elif arr.shape[2] == 3:
             arr = np.concatenate([arr, np.ones((*arr.shape[:2], 1), dtype=np.float32)], axis=-1)
         tgt = tuple(tspec.get("target_size", [arr.shape[1], arr.shape[0]]))
+        if is_particle_diffuse:
+            # Enforce WH3 3-bucket diffuse Texture2DArray law: square in {512, 1024, 2048} + BC7_UNORM_SRGB!
+            tgt = _wh3_diffuse_bucket_size(tgt[0], tgt[1])
+            fmt = "BC7_UNORM_SRGB"
         tileable = bool(tspec.get("tileable", usage in ("mesh_flux", "mesh_global_mask", "mesh_colour_overlay")))
-        target_hw = tuple(reversed(tspec.get("target_size", [arr.shape[1], arr.shape[0]])))
+        target_hw = (tgt[1], tgt[0])
         if arr.shape[:2] != target_hw:
             if tileable:
                 arr = upsample_seamless(arr, tgt)
+            elif usage == "particle_flipbook":
+                # Keep exact flipbook cell boundaries (never shrink sheet with outer border_px!)
+                arr = upsample_clamped(arr, tgt, border_px=0, neutral_rgba=(0.0, 0.0, 0.0, 0.0))
             else:
                 arr = upsample_clamped(arr, tgt, border_px=8, neutral_rgba=(0.0, 0.0, 0.0, 0.0))
         premul = bool(tspec.get("premultiply_alpha", False))
@@ -187,6 +216,9 @@ def _compile_single_texture(ir_dir: str, tid: str, tspec: dict, tex_cache_dir: s
             srgb_format=fmt=="BC7_UNORM_SRGB",
         )
 
+    if usage in ("decal_scorch","decal_emissive"):
+        import decal_mips
+        decal_mips.seal(cache_path)
     with open(cache_path, "rb") as f:
         return tid, vpath, f.read()
 
@@ -211,7 +243,7 @@ def _compile_textures(ir_dir: str, manifest: dict, staging_dir: str) -> tuple[di
     return pack_assets, id_to_vpath
 
 
-def _compile_materials(manifest: dict, tex_vpaths: dict[str, str]) -> tuple[dict[str, bytes], dict[str, str]]:
+def _compile_materials(manifest: dict, tex_vpaths: dict[str, str], ir_dir=None) -> tuple[dict[str, bytes], dict[str, str]]:
     pack_assets: dict[str, bytes] = {}
     id_to_vpath: dict[str, str] = {}
     default_white = "commontextures/default_white.dds"
@@ -219,6 +251,22 @@ def _compile_materials(manifest: dict, tex_vpaths: dict[str, str]) -> tuple[dict
     for mat_id, mspec in manifest["materials"].items():
         vpath = norm_pack_path(mspec["pack_path"])
         shader = mspec.get("shader", "wh_vfx_mesh_vertex_anim")
+        import native_vfx_profiles as profiles
+        if "bridge" in mspec:
+            import shader_bridge
+            blob,extra=shader_bridge.material(mat_id,mspec,tex_vpaths,ir_dir)
+            for key,payload in extra.items():
+                key=norm_pack_path(key)
+                if key in pack_assets and pack_assets[key]!=payload:
+                    raise ValueError("Conflicting shader assets: "+key)
+                pack_assets[key]=payload
+            pack_assets[vpath]=blob
+            id_to_vpath[mat_id]=vpath.replace(chr(92),"/")
+            continue
+        if shader in profiles.TEMPLATES:
+            pack_assets[vpath]=profiles.material(mat_id,mspec,tex_vpaths)
+            id_to_vpath[mat_id]=vpath.replace(chr(92),"/")
+            continue
         if shader in (native_rigid.BLACK, native_rigid.LENS):
             pack_assets[vpath] = native_rigid.material(shader, mat_id, mspec)
             id_to_vpath[mat_id] = vpath.replace(chr(92), "/")
@@ -309,6 +357,12 @@ def _compile_meshes(ir_dir: str, manifest: dict, mat_vpaths: dict[str, str]) -> 
     id_to_wsmodel: dict[str, str] = {}
 
     for mesh_id, mspec in manifest["meshes"].items():
+        if "stock_wsmodel" in mspec:
+            import shader_bridge
+            path=norm_pack_path(mspec["wsmodel_pack_path"])
+            pack_assets[path]=shader_bridge.host(mspec,manifest)
+            id_to_wsmodel[mesh_id]=path.replace(chr(92),"/")
+            continue
         z = np.load(os.path.join(ir_dir, mspec["source_npz"]))
         verts = np.asarray(z["vertices"], dtype=np.float32)
         faces = np.asarray(z["indices"], dtype=np.uint32).reshape(-1, 3)
@@ -414,21 +468,15 @@ def _one_shot_em_life(lt: float, has_carrier_anim: bool = False, requested_win: 
       Vanilla single-shot rigids (e.g. main_beam_outer: LifeTime=0.10, PLife=10.8) prevent this by
       guaranteeing EmLife < ParticleLifeTime strictly.
     """
-    lt = max(float(lt), 0.01)
-    if has_carrier_anim:
+    lt = float(lt)
+    if has_carrier_anim and lt >= .09:
         # Emitter needs to stay alive to drive EmitterOrientation(u), so stop strictly BEFORE ParticleLifeTime
-        margin = min(0.15, max(0.012, lt * 0.04))
-        max_safe = max(0.008, lt - margin)
+        max_safe = stability.max_window(lt, rotating=True)
         win = min(float(requested_win), max_safe) if requested_win is not None else max_safe
-        win = max(0.008, min(win, max_safe))
-        return win, _one_shot_rate_curve(max(40.0, 2.0 / win), win)
-    else:
-        # Standard single-shot: die right after frame-0 spawn (vanilla main_beam_outer pattern)
-        max_safe = min(0.05, max(0.008, lt * 0.4))
-        win = min(float(requested_win), max_safe) if requested_win is not None else max_safe
-        win = max(0.008, min(win, max_safe))
-        rate = max(60.0, 2.0 / win)
-        return win, scalar_curve(rate)
+        win = max(0.045, min(win, max_safe))
+        return win, (scalar_curve(1000.) if win<=.075 else _one_shot_rate_curve(max(40.0, 2.0 / win), win))
+    win = stability.window(lt, requested_win)
+    return win, scalar_curve(max(1000.,2./win))
 
 
 def _compile_emitters_and_wrappers(
@@ -445,10 +493,14 @@ def _compile_emitters_and_wrappers(
 
     native_banks = {}
     # 1. Rigid mesh emitters
-    for spec in manifest.get("rigid_emitters", []):
+    snapshots,tracks=stability.schedule(manifest)
+    if tracks: print("[Stability] continuous tracks:",len(tracks))
+    for spec in snapshots:
         wk = spec["wrapper_vfx_key"]
         eid = spec["name"]
         shader = manifest["materials"][manifest["meshes"][spec["mesh_id"]]["material_id"]]["shader"]
+        if shader in stability.OLD_GROUND:
+            raise ValueError(eid+": "+stability.GROUND_HINT)
         if shader in (native_rigid.BLACK, native_rigid.LENS):
             from vfx_xml_compiler import WH3_VFX_DESC_PACK, parse_wh3_vfx_xml
             lib, template = (("vfx/wh3_dlc25_lib_unit_garagrim.xml", "continuous_rigid2") if shader == native_rigid.BLACK
@@ -563,6 +615,25 @@ def _compile_emitters_and_wrappers(
         em, bc, rs = bank.clone_triple("TRAIL_decal_emissive", eid)
         st = float(spec["start_time"])
         lt = float(spec["life_time"])
+        if "textures" in manifest:
+            issue=stability.decal_error(spec,manifest["textures"][spec["texture_id"]])
+            if issue: raise ValueError(eid+": "+issue)
+        set_prop(em,"ParticleInitialScale",text=vec3_curve(1,1,1))
+        set_prop(em,"ParticleInitialAlpha",text=scalar_curve(1))
+        set_prop(em,"EmitterPosition",text=vec3_curve(*spec.get("offset_xyz",[0,0,0])))
+        set_prop(em,"ParticleSimulationSpace",value="LOCAL_SPACE_POSITION_ROTATION")
+        # TRAIL_decal_emissive carries distance spacing; these are timed footprints.
+        for prop in em.findall("./property[@name='SpawnSpacing']"):
+            em.remove(prop)
+        set_prop(em,"ParticlesSpawnOnTerrain",value="true")
+        set_prop(em,"ParticlesFollowTerrain",value="true")
+        set_prop(em,"SpawnAreaBox",text=vec3_curve(0,0,0))
+        set_prop(em,"SpawnAreaCurve",text=encode_curve({"inner_radius":[(0.,0.)],"outer_radius":[(0.,0.)]}))
+        set_prop(em,"ParticleInitialSpeed",text=scalar_curve(0))
+        for force in ("ForceA","ForceB","ForceC"):
+            set_prop(em,force,text=vec3_curve(0,0,0))
+        for spin in ("ParticleSpin_Min","ParticleSpin_Max"):
+            set_prop(em,spin,extra_attrs=dict(x="0",y="0",z="0"))
         d_win, d_rate = _one_shot_em_life(lt, has_carrier_anim=False)
         set_prop(em, "StartTime", tag="ranged_property", extra_attrs={"min": f"{st:.4f}", "max": f"{st:.4f}"})
         set_prop(em, "LifeTime", tag="ranged_property", extra_attrs={"min": f"{d_win:.4f}", "max": f"{d_win:.4f}"})
@@ -590,6 +661,9 @@ def _compile_emitters_and_wrappers(
                 if frag == "ps_texture":
                     mod.find("./texture_property[@name='diffuse']").set("path", tex_vpaths[spec["texture_id"]].replace("/", "\\"))
                     mod.find("./property[@name='pre_multiplied_alpha']").set("value", "true" if spec["pre_multiplied_alpha"] else "false")
+                    ov_p = mod.find("./property[@name='overlay_colour']")
+                    if ov_p is not None:
+                        ov_p.set("value", "true" if spec.get("overlay_colour", False) else "false")
                 elif frag == "ps_lighting":
                     if not spec["keep_ps_lighting"]:
                         q0.remove(mod)
@@ -612,7 +686,8 @@ def _compile_emitters_and_wrappers(
                         })
         for p in list(rs.findall("./property[@name='scene_view_type']")):
             rs.remove(p)
-        ET.SubElement(rs, "property", {"name": "scene_view_type", "quality": "0", "value": rp})
+        for tier in ("0","1","2"):
+            ET.SubElement(rs, "property", {"name":"scene_view_type","quality":tier,"value":rp})
         ensure_all_quality_tiers(em, cull_far=cull_far, cull_max=cull_max)
         triples_by_wrapper[wk].append((em, bc, rs))
 
@@ -627,7 +702,11 @@ def _compile_emitters_and_wrappers(
             and abs(float(spec.get("gravity", 0.0))) <= 1e-4
             and int(spec.get("max_particles", spec.get("burst_count", 1) or 1)) <= 8
         )
-        default_donor = "START_flash" if (is_horiz or is_static_flare) else "TRAIL_embers_bounce"
+        custom_id=spec.get("custom_material_id")
+        if custom_id is not None:
+            import native_vfx_profiles as profiles
+            profiles.validate_particle(spec,manifest["materials"])
+        default_donor = "START_flash" if (custom_id is not None or is_horiz or is_static_flare) else "TRAIL_embers_bounce"
         em, bc, rs = bank.clone_triple(spec.get("template_emitter", default_donor), eid)
         st = float(spec["start_time"])
         dur = float(spec["duration"])
@@ -651,17 +730,46 @@ def _compile_emitters_and_wrappers(
         if rad > 1e-4:
             r_in = rad * 0.7 if spec.get("emitter_shape") == "ring" else 0.0
             set_prop(em, "SpawnAreaCurve", text=encode_curve({"inner_radius": [(0.0, r_in)], "outer_radius": [(0.0, rad)]}))
+        else:
+            set_prop(em, "SpawnAreaCurve", text=encode_curve({"inner_radius": [(0.0, 0.0)], "outer_radius": [(0.0, 0.0)]}))
         eh = float(spec.get("emitter_height", 0.0))
         if eh > 1e-4:
             set_prop(em, "SpawnAreaBox", text=vec3_curve(rad * 2.0, eh, rad * 2.0))
+        else:
+            set_prop(em, "SpawnAreaBox", text=vec3_curve(0.0, 0.0, 0.0))
         set_prop(em, "ParticleInitialSpeed", text=scalar_curve(float(spec.get("velocity_radial", 0.0 if default_donor == "START_flash" else 6.0))))
         set_prop(em, "ParticleDeceleration", text=scalar_curve(float(spec.get("drag", 0.0))))
-        set_prop(em, "ForceA", text=vec3_curve(0.0, float(spec.get("gravity", 0.0)) * 100.0, 0.0))
+        # Reset TRAIL_embers_bounce donor leak (screen-depth collision bounces/kills particles inside character meshes!)
+        set_prop(em, "EnableCollisions", value="true" if bool(spec.get("enable_collisions", False)) else "false")
+        sim_space = spec.get("simulation_space")
+        if sim_space == "local":
+            set_prop(em, "ParticleSimulationSpace", value="LOCAL_SPACE_POSITION_ROTATION")
+        elif sim_space == "local_position":
+            set_prop(em, "ParticleSimulationSpace", value="LOCAL_SPACE_POSITION_ONLY")
+        elif sim_space == "world":
+            for sp_el in list(em.findall("./property[@name='ParticleSimulationSpace']")):
+                em.remove(sp_el)
+        if spec.get("force_xyz") is not None:
+            fx, fy, fz = [float(v) * 100.0 for v in spec["force_xyz"]]
+            set_prop(em, "ForceA", text=vec3_curve(fx, fy, fz))
+        else:
+            set_prop(em, "ForceA", text=vec3_curve(0.0, float(spec.get("gravity", 0.0)) * 100.0, 0.0))
+        # Remove any legacy/invalid VectorFieldTexture tag; Warhammer3.exe ONLY reads VectorFieldStrId!
+        for bad_vf in list(em.findall("./property[@name='VectorFieldTexture']")):
+            em.remove(bad_vf)
         if spec.get("vectorfield_texture_id") and spec["vectorfield_texture_id"] in tex_vpaths:
-            set_prop(em, "VectorFieldTexture", value=tex_vpaths[spec["vectorfield_texture_id"]].replace("/", "\\"))
+            set_prop(em, "VectorFieldStrId", value=tex_vpaths[spec["vectorfield_texture_id"]].replace("\\", "/"))
             set_prop(em, "VectorFieldSize", text=scalar_curve(float(spec.get("vectorfield_size", 40.0))))
-            set_prop(em, "VectorFieldStrength", text=scalar_curve(float(spec.get("vectorfield_strength", 25.0))))
-            set_prop(em, "VectorFieldTightness", text=scalar_curve(float(spec.get("vectorfield_tightness", 0.65))))
+            set_prop(em, "VectorFieldStrength", text=scalar_curve(float(spec.get("vectorfield_strength", 0.25))))
+            set_prop(em, "VectorFieldTightness", text=scalar_curve(float(spec.get("vectorfield_tightness", 0.0))))
+            if spec.get("vectorfield_offset_xyz") is not None:
+                set_prop(em, "VectorFieldPosition", text=vec3_curve(*[float(v) for v in spec["vectorfield_offset_xyz"]]))
+            if "vectorfield_tiled" in spec:
+                set_prop(em, "TiledVectorField", value="true" if bool(spec["vectorfield_tiled"]) else "false")
+        else:
+            # Ensure VectorFieldTightness is 0 when no vectorfield is bound (WH3 damps vel by (1-tightness) even when vf_id==-1!)
+            set_prop(em, "VectorFieldStrength", text=scalar_curve(0.0))
+            set_prop(em, "VectorFieldTightness", text=scalar_curve(0.0))
         if spec.get("size_curve"):
             sc = spec["size_curve"]
             set_prop(em, "ParticleScale", text=encode_curve({
@@ -671,17 +779,27 @@ def _compile_emitters_and_wrappers(
             }))
 
         # Resolve flipbook grid from emitter OR referenced texture spec
-        tex_meta = manifest["textures"].get(spec["texture_id"], {})
+        tex_meta = manifest["textures"].get(spec.get("texture_id"), {})
         fb_grid = spec.get("flipbook_grid") or tex_meta.get("flipbook_grid")
         fb_fps = float(spec.get("flipbook_fps", 24.0))
 
         q0 = bc.find("./quality[@value='0']")
+        if custom_id is not None:
+            profiles.bind_particle(q0,manifest["materials"][custom_id]["pack_path"])
+            # Strip the donor's randomized starting diameter and roll.
+            set_prop(em,"ParticleInitialScale",text=vec3_curve(1.,1.,1.))
+            set_prop(em,"ParticleInitialAlpha",text=scalar_curve(1.))
+            for key in ("ParticleOrientationMin","ParticleOrientationMax","ParticleSpin_Min","ParticleSpin_Max"):
+                set_prop(em,key,extra_attrs=dict(x="0",y="0",z="0"))
         if q0 is not None:
             for mod in list(q0.findall("./modifier")):
                 frag = mod.get("fragment")
                 if frag == "ps_texture":
                     mod.find("./texture_property[@name='diffuse']").set("path", tex_vpaths[spec["texture_id"]].replace("/", "\\"))
                     mod.find("./property[@name='pre_multiplied_alpha']").set("value", "true" if spec["pre_multiplied_alpha"] else "false")
+                    ov_p = mod.find("./property[@name='overlay_colour']")
+                    if ov_p is not None:
+                        ov_p.set("value", "true" if spec.get("overlay_colour", False) else "false")
                 elif frag in ("vs_cell_texture","vs_animated_texture"):
                     if fb_grid or frag == "vs_cell_texture":
                         q0.remove(mod)
@@ -699,6 +817,9 @@ def _compile_emitters_and_wrappers(
                         pa = mod.find("./property[@name='additive_blend_mul']")
                         if pa is not None:
                             pa.set("value", f"{float(spec.get('additive_blend_mul', 0.75)):.2f}")
+                        esl = mod.find("./property[@name='enable_simple_lighting']")
+                        if esl is not None:
+                            esl.set("value", "true" if bool(spec.get("enable_simple_lighting", False)) else "false")
                 elif frag == "vs_translation":
                     pr = mod.find("./property[@name='restriction']")
                     if pr is not None:
@@ -870,9 +991,9 @@ def _compile_emitters_and_wrappers(
                     prop = node.find("./property[@name='ParticleSimulationSpace']")
                     if prop is None:
                         set_prop(node, "ParticleSimulationSpace", value="LOCAL_SPACE_POSITION_ROTATION")
-                set_prop(node, "ParticlesFollowTerrain", value="true" if ground else "false")
                 view = stack.find("./property[@name='scene_view_type']")
                 pass_name = view.get("value") if view is not None else ""
+                set_prop(node,"ParticlesFollowTerrain",value="true" if ground or pass_name in stability.DECALS else "false")
                 if pass_name in ("DISTORTION","DEFERRED_DECAL","DEFERRED_DECAL_EMISSIVE","DEFERRED_DYNAMIC_LIGHT"):
                     # These IR types describe a fixed optic/footprint/light. Do not inherit a
                     # random launch offset or upward ballistic drift from a vanilla donor.
@@ -943,12 +1064,19 @@ def _compile_emitters_and_wrappers(
 
 
 def main():
+    if '--native-candidate' in sys.argv[1:]:
+        from native_ir import command
+        return command('bake')
     ap = argparse.ArgumentParser(description="WH3 Route-A Universal Data-Driven VFX Baker (IR -> .pack + L1 + L2)")
     ap.add_argument("--ir", required=True, help="IR directory containing manifest.json")
     ap.add_argument("--pack", required=True, help="Target PFH5 .pack path to update")
     ap.add_argument("--baseline-pack", help="Optional immutable clean baseline pack (defaults to <pack>.bak_pre_ir)")
+    ap.add_argument("--replace-from", help="Explicit replacement: previous effect-only sandbox whose colliding bytes must match the installed pack")
     ap.add_argument("--work-dir", help="Optional staging & preview output directory")
     ap.add_argument("--env", default="daylight", choices=ENV_NAMES, help="WH3 environment preset for L2 preview")
+    ap.add_argument("--authored-candidate",action="store_true",
+                    help="Installed PS only: strict replay to a fresh *.l3_candidate.pack; no release")
+    ap.add_argument("--review-signoff", help="Lock L2 to a complete reviewed sandbox; require per-frame parity before publishing")
     ap.add_argument("--preview-pack",help="Before writing, compare every compiled asset to the reviewed Stage-1 sandbox pack")
     ap.add_argument("--width",type=int,default=640);ap.add_argument("--height",type=int,default=360)
     ap.add_argument("--supersample",type=int,choices=(1,2),default=1);ap.add_argument("--cam-mode",choices=("auto","ground","beam","close"),default="auto")
@@ -957,6 +1085,9 @@ def main():
     ap.add_argument("--slope-deg",type=float, default=0.)
     args = ap.parse_args()
     if not -35<=args.slope_deg<=35:ap.error("--slope-deg range: -35..35")
+
+    from vfx_publish import check_release_target, identity, staged_bake
+    check_release_target(args.pack)
 
     # Step 1: L1-A Preflight Gate
     print("[Gate L1-A] Running preflight spec validation on IR...")
@@ -969,10 +1100,21 @@ def main():
     with open(os.path.join(args.ir, "manifest.json"), "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
+    from workflow_shaders import sandbox_only
+    restricted=sandbox_only(manifest)
+    if args.authored_candidate:
+        from authored_programs import candidate_args
+        candidate_args(args,manifest)
+    elif restricted:
+        raise ValueError("Sandbox-only shader route: "+", ".join(restricted)+". Not cleared for publication. Use preview_ir.py --keep-sandbox-pack; --skip-l2 cannot release it.")
     eff_id = manifest["meta"]["effect_id"]
     work_dir = args.work_dir or os.path.join(os.path.dirname(os.path.abspath(args.ir)), f"build_{eff_id}")
     from pfh5 import guard_output
     guard_output(work_dir);guard_output(args.pack)
+    import l2_review
+    review = l2_review.load_review(args, manifest, work_dir)
+    if not review:
+        print("[Legacy] No locked L2 review. This run cannot certify visual parity.")
     backup_path=args.baseline_pack or args.pack+".bak_pre_ir"
     if not os.path.isfile(backup_path):guard_output(backup_path)
     staging_dir = os.path.join(work_dir, "staging")
@@ -980,13 +1122,19 @@ def main():
 
     from host_checks import check_hosts
     base=args.baseline_pack or (args.pack+".bak_pre_ir")
-    check_hosts(manifest,base if os.path.isfile(base) else args.pack)
+    target_version, seed_version = identity(args.pack), identity(base)
+    if args.authored_candidate and target_version is not None:
+        raise ValueError('Candidate path is no longer empty')
+    check_hosts(manifest,args.pack if target_version is not None else base)
 
     # Step 2: Compile Assets
     print("[Bake 1/4] Compiling DDS textures...")
     pack_assets, tex_vpaths = _compile_textures(args.ir, manifest, staging_dir)
     print("[Bake 2/4] Compiling Route-A materials...")
-    mat_assets, mat_vpaths = _compile_materials(manifest, tex_vpaths)
+    mat_assets, mat_vpaths = _compile_materials(manifest, tex_vpaths,args.ir)
+    if args.authored_candidate:
+        import shader_bridge
+        shader_bridge.check_paths(pack_assets,mat_assets)
     pack_assets.update(mat_assets)
     print("[Bake 3/4] Compiling RMV2 v7 meshes (pivot=0) & .wsmodels...")
     mesh_assets, mesh_wsmodels = _compile_meshes(args.ir, manifest, mat_vpaths)
@@ -998,6 +1146,8 @@ def main():
     db_slice_path = f"db\\particle_effects_tables\\{manifest['meta']['prefix']}_{eff_id}"
     pack_assets[db_slice_path] = build_particle_effects_table(registration_keys(manifest,lib_keys))
 
+    if review and wrapper_keys != review["wrappers"]:
+        raise ValueError("Reviewed wrappers differ; remove test aliases and review again")
     if args.preview_pack:
         approved=PFH5Pack(args.preview_pack)
         if {norm_pack_path(n).lower() for n in pack_assets}!={norm_pack_path(row[0]).lower() for row in approved.entries}:
@@ -1005,60 +1155,49 @@ def main():
         for name,data in pack_assets.items():
             if not approved.has(name) or approved.read(name)!=data:raise ValueError("Preview asset differs; review again before writing: "+name)
         print(f"[Parity] {len(pack_assets)} compiled payloads match reference sandbox")
-    # Immutable backup & PFH5 write + SHA-256 readback verify
-    baseline = args.baseline_pack or (args.pack + ".bak_pre_ir")
-    if os.path.realpath(baseline)==os.path.realpath(args.pack):raise ValueError("Immutable baseline cannot be the output pack")
-    if not os.path.isfile(baseline):
-        if os.path.isfile(args.pack):
-            shutil.copy2(args.pack, baseline)
-            print(f"[Backup] Created immutable baseline backup -> {baseline}")
-        else:
-            raise FileNotFoundError(f"Target pack does not exist and no --baseline-pack supplied: {args.pack}")
+    with staged_bake(args.pack, base, pack_assets, args.replace_from,
+                     expected=target_version, seed_expected=seed_version) as (candidate, stats):
+        print(f"[PFH5] Candidate write/readback verified: {stats}")
+        # Step 3: L1-B Post-Bake Pack Gate
+        print("[Gate L1-B] Running post-bake binary pack readback validation...")
+        records=None
+        if args.authored_candidate:
+            records=shader_bridge.stage(manifest,args.ir,tex_vpaths,PFH5Pack(candidate))
+        pk_rep = validate_pack(str(candidate), wrapper_keys, check_dds_borders=True,bridge_records=records)
+        pk_rep.print_summary()
+        if not pk_rep.passed:
+            print("[FAIL] Compiled pack failed L1-B binary audit!")
+            sys.exit(1)
 
-    base_pk = PFH5Pack(baseline)
-    stats = base_pk.write_updated(args.pack, pack_assets, compress_threshold=0)
-    print(f"[PFH5] Write + SHA-256 readback verified: {stats}")
-
-    # Step 3: L1-B Post-Bake Pack Gate
-    print("[Gate L1-B] Running post-bake binary pack readback validation...")
-    pk_rep = validate_pack(args.pack, wrapper_keys, check_dds_borders=True)
-    pk_rep.print_summary()
-    if not pk_rep.passed:
-        print("[FAIL] Compiled pack failed L1-B binary audit!")
-        sys.exit(1)
-
-    # Step 4: L2 Pack-driven WH3 GPU Preview
-    if not args.skip_l2:
-        print("[Gate L2] Running Pack-driven WH3 GPU preview...")
-        preview_py = os.path.join(HERE, "wh3_true_preview.py")
-        out_sheet = os.path.join(work_dir, f"{eff_id}_l2_sheet.png")
-        out_diag = os.path.join(work_dir, f"{eff_id}_l2_diag.png")
-        out_tel = os.path.join(work_dir, f"{eff_id}_l2_telemetry.json")
-        dur = float(manifest["meta"]["duration_sec"])
-        phases = manifest["meta"].get("preview_phases_sec") or [round(dur * f, 2) for f in (0.06, 0.22, 0.40, 0.58, 0.78, 0.94)]
-        cmd = [
-            PYTHON_EXE, preview_py,
-            "--pack", args.pack, "--width",str(args.width),"--height",str(args.height),"--cam-mode",args.cam_mode,"--supersample",str(args.supersample),
-            "--wrappers", ",".join(wrapper_keys),
-            "--out-sheet", out_sheet,
-            "--diagnostic-strip", out_diag,
-            "--telemetry-out", out_tel,
-            "--env", args.env, "--slope-deg", str(args.slope_deg),
-            "--times", ",".join(str(x) for x in phases),
-            "--diag-time", str(phases[len(phases) // 2]),
-        ]
-        if any(w.get("terrain_attach") for w in manifest["host_binding"]["wrappers"]):cmd.append("--sample-spawn-box")
-        if args.cam_mode=="auto" and "preview_framing_m" in manifest["meta"]:cmd.extend(["--framing-m",*map(str,manifest["meta"]["preview_framing_m"])])
-        if args.render_video:
-            cmd.extend(["--video", os.path.join(work_dir, f"{eff_id}_l2_preview.mp4"), "--video-duration", str(dur)])
-        res = subprocess.run(cmd)
-        if res.returncode != 0:
-            print("[FAIL] L2 previewer exited with error!")
-            sys.exit(res.returncode)
+        # Step 4: L2 Pack-driven WH3 GPU Preview
+        if not args.skip_l2:
+            print("[Gate L2] Running Pack-driven WH3 GPU preview...")
+            capture = l2_review.recipe(manifest,args)
+            import l2_timing
+            audit = l2_timing.assess(candidate, wrapper_keys, capture["duration"], capture["fps"], manifest)
+            if audit["stability"]["issues"]:raise ValueError(audit["stability"]["issues"])
+            if review:
+                if audit != review["temporal_sampling"]:
+                    raise ValueError("Temporal coverage changed; review again")
+            rendered, comparisons, omissions = l2_review.render(
+                candidate, wrapper_keys, work_dir, eff_id, capture, movie=args.render_video)
+            out_tel = rendered["telemetry_json"]
+            if omissions:
+                raise ValueError("L2 PARTIAL; candidate not published: " + "; ".join(omissions))
+            if review:
+                l2_review.compare(review, rendered, comparisons, work_dir, len(pack_assets))
 
     if not args.skip_l2:
-        with open(out_tel,encoding="utf8") as f: omissions=json.load(f)["omissions"]
-        if omissions: print("[L2 PARTIAL]", *omissions,sep="\n")
+        # The renderer consumed the same bytes under the candidate name before promotion.
+        sidecars = [out_tel] + [os.path.splitext(sheet)[0]+".json"
+                               for env, sheet in comparisons.items() if env != args.env]
+        for sidecar in sidecars:
+            with open(sidecar, encoding="utf8") as f: telemetry = json.load(f)
+            telemetry["pack"] = os.path.abspath(args.pack)
+            with open(sidecar, "w", encoding="utf8") as f: json.dump(telemetry, f, indent=2)
+    if args.authored_candidate:
+        print('[L2 ONLY] Independent candidate ready. Batch L3 pending; not release approval:',args.pack)
+        return
     print(f"\n[DONE] Universal Route-A bake complete for '{eff_id}' -> {args.pack}")
 
 
